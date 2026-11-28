@@ -19,7 +19,9 @@ pub struct RepoContext {
     pub exclude_path: PathBuf,
 }
 
-/// Discovers the enclosing Git repository in-process using `gix`.
+/// Discovers the enclosing Git repository in-process using lightweight `gix::discover::upwards`.
+///
+/// Avoids parsing global/system Git config or opening packfiles on the CLI cold-start hot path.
 ///
 /// # Errors
 /// Returns [`AgError::NotAGitRepo`] if `start_dir` is not inside a Git working tree.
@@ -32,19 +34,17 @@ pub fn discover_repo(start_dir: &Path) -> AgResult<RepoContext> {
     );
     let _enter = span.enter();
 
-    let repo = gix::discover(start_dir).map_err(|_| AgError::NotAGitRepo {
-        path: start_dir.display().to_string(),
-    })?;
-
-    let repo_root = repo
-        .work_dir()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| AgError::NotAGitRepo {
-            path: format!("{} (bare repository is not supported)", start_dir.display()),
+    let (repo_path, _trust) =
+        gix::discover::upwards(start_dir).map_err(|_| AgError::NotAGitRepo {
+            path: start_dir.display().to_string(),
         })?;
 
-    let git_dir = repo.git_dir().to_path_buf();
-    let common_dir = repo.common_dir().to_path_buf();
+    let (git_dir, work_dir) = repo_path.into_repository_and_work_tree_directories();
+    let repo_root = work_dir.ok_or_else(|| AgError::NotAGitRepo {
+        path: format!("{} (bare repository is not supported)", start_dir.display()),
+    })?;
+
+    let common_dir = resolve_common_dir(&git_dir);
     let ag_dir = repo_root.join(".ag");
     let db_path = ag_dir.join("state.db");
     let config_path = ag_dir.join("config.toml");
@@ -59,6 +59,23 @@ pub fn discover_repo(start_dir: &Path) -> AgResult<RepoContext> {
         config_path,
         exclude_path,
     })
+}
+
+fn resolve_common_dir(git_dir: &Path) -> PathBuf {
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(raw) = std::fs::read_to_string(&commondir_file) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                git_dir.join(candidate)
+            };
+            return std::fs::canonicalize(&joined).unwrap_or(joined);
+        }
+    }
+    git_dir.to_path_buf()
 }
 
 /// Checks whether `.ag/` is already excluded in `.git/info/exclude`.

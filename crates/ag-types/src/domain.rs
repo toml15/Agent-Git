@@ -209,3 +209,130 @@ pub struct DoctorReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<Vec<ConfigEntry>>,
 }
+
+/// Request payload for starting a new isolated agent session (`ag session start`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStartRequest {
+    pub agent_id: String,
+    pub intent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+}
+
+/// Result returned by `ag session start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStartReport {
+    pub session: Session,
+    pub ref_name: String,
+    pub env: BTreeMap<String, String>,
+}
+
+/// Result returned by `ag session discard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDiscardReport {
+    pub session_id: String,
+    pub worktree_removed: bool,
+    pub ref_deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_ref: Option<String>,
+}
+
+/// Request payload for creating a speculative checkpoint (`ag checkpoint create`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointCreateRequest {
+    pub session_id: String,
+    pub intent_note: String,
+}
+
+/// Request payload for rolling back a session worktree (`ag checkpoint rollback`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRollbackRequest {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    pub to_base: bool,
+}
+
+/// Result returned by `ag checkpoint rollback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRollbackReport {
+    pub session_id: String,
+    pub target_commit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_seq: Option<u32>,
+    pub files_restored: u32,
+}
+
+/// Request payload for executing configured verification checks (`ag verify`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRunRequest {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    pub full_log: bool,
+}
+
+/// Execution result of a single configured verification command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifyCommandResult {
+    pub command: String,
+    pub exit_code: i32,
+    pub passed: bool,
+    pub timed_out: bool,
+    pub duration_ms: f64,
+}
+
+/// Aggregated verification report returned by `ag verify`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifyReport {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    pub passed: bool,
+    pub duration_ms: f64,
+    pub commands_run: Vec<VerifyCommandResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_ref: Option<String>,
+}
+
+/// Request payload for promoting a verified session onto a target Git branch (`ag promote`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromoteRequest {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    pub commit_message: String,
+    pub skip_verify: bool,
+}
+
+/// Result returned by `ag promote`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromoteReport {
+    pub session_id: String,
+    pub target_branch: String,
+    pub promoted_commit: String,
+    pub verify_status: VerifyStatus,
+    pub worktree_removed: bool,
+    pub map_updated: bool,
+}
+
+/// Bounded slice of a persisted SQLite `output_blobs` record (`ag output <ref_id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSliceReport {
+    pub ref_id: String,
+    pub command: String,
+    pub total_bytes: usize,
+    pub offset: usize,
+    pub returned_bytes: usize,
+    pub eof: bool,
+    pub content: String,
+}

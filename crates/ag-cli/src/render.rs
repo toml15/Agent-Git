@@ -4,8 +4,9 @@
 use ag_core::output_budget::enforce_output_budget;
 use ag_core::store::Store;
 use ag_types::{
-    AgError, AgResult, CheckStatus, CommandErrorPayload, CommandOutput, Config, DoctorReport,
-    InitReport, OutputBudget, OutputFormat, PhaseTimings,
+    AgError, AgResult, CheckStatus, Checkpoint, CheckpointRollbackReport, CommandErrorPayload,
+    CommandOutput, Config, DoctorReport, InitReport, OutputBudget, OutputFormat, OutputSliceReport,
+    PhaseTimings, PromoteReport, Session, SessionDiscardReport, SessionStartReport, VerifyReport,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -21,6 +22,8 @@ pub struct RenderContext<'a> {
     pub config: &'a Config,
     pub store: Option<&'a Store>,
     pub timings: &'a PhaseTimings,
+    pub pre_truncated: bool,
+    pub pre_full_ref: Option<&'a str>,
 }
 
 /// Writes a successful command output to `stdout` (and optional `--timing` summary to `stderr`).
@@ -58,6 +61,10 @@ pub fn emit_success<T: Serialize>(
         }
         OutputFormat::Json | OutputFormat::Compact | OutputFormat::Jsonl => {
             let mut envelope = CommandOutput::ok(ctx.command, ctx.backend, data);
+            envelope.truncated = ctx.pre_truncated;
+            if let Some(ref_id) = ctx.pre_full_ref {
+                envelope.full_ref = Some(ref_id.to_string());
+            }
             if show_timing && !ctx.timings.is_empty() {
                 envelope = envelope.with_timing(ctx.timings.clone());
             }
@@ -240,6 +247,159 @@ pub fn format_doctor_human(report: &DoctorReport) -> String {
     }
 
     out.trim_end().to_string()
+}
+
+/// Formats [`SessionStartReport`] for human-readable output.
+#[must_use]
+pub fn format_session_start_human(report: &SessionStartReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Started session {}", report.session.id);
+    let _ = writeln!(out, "  agent:       {}", report.session.agent_id);
+    let _ = writeln!(out, "  intent:      {}", report.session.intent);
+    let _ = writeln!(out, "  worktree:    {}", report.session.worktree_path);
+    let _ = writeln!(out, "  ref:         {}", report.ref_name);
+    let _ = writeln!(out, "  base_commit: {}", report.session.base_commit);
+    let _ = write!(out, "  port_base:   {}", report.session.port_base);
+    out
+}
+
+/// Formats a list of [`Session`]s for human-readable output.
+#[must_use]
+pub fn format_session_list_human(sessions: &[Session]) -> String {
+    if sessions.is_empty() {
+        return "No sessions found.".to_string();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<32} {:<10} {:<14} {:<6} INTENT",
+        "SESSION_ID", "STATUS", "AGENT", "PORT"
+    );
+    for s in sessions {
+        let _ = writeln!(
+            out,
+            "{:<32} {:<10?} {:<14} {:<6} {}",
+            s.id, s.status, s.agent_id, s.port_base, s.intent
+        );
+    }
+    out.trim_end().to_string()
+}
+
+/// Formats [`SessionDiscardReport`] for human-readable output.
+#[must_use]
+pub fn format_session_discard_human(report: &SessionDiscardReport) -> String {
+    let mut out = format!(
+        "Discarded session {} (worktree_removed={}, ref_deleted={})",
+        report.session_id, report.worktree_removed, report.ref_deleted
+    );
+    if let Some(archive) = &report.archived_ref {
+        let _ = write!(out, "\n  archived_ref: {archive}");
+    }
+    out
+}
+
+/// Formats a created [`Checkpoint`] for human-readable output.
+#[must_use]
+pub fn format_checkpoint_human(ckpt: &Checkpoint) -> String {
+    let short_sha = &ckpt.git_commit[..ckpt.git_commit.len().min(10)];
+    format!(
+        "Created checkpoint #{} ({}) on session {}\n  commit:        {}\n  files_changed: {}\n  diff_bytes:    {}\n  intent:        {}",
+        ckpt.seq,
+        ckpt.id,
+        ckpt.session_id,
+        short_sha,
+        ckpt.files_changed,
+        ckpt.diff_bytes,
+        ckpt.intent_note
+    )
+}
+
+/// Formats a list of [`Checkpoint`]s for human-readable output.
+#[must_use]
+pub fn format_checkpoint_list_human(checkpoints: &[Checkpoint]) -> String {
+    if checkpoints.is_empty() {
+        return "No checkpoints found.".to_string();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<5} {:<32} {:<10} {:<8} {:<10} INTENT",
+        "SEQ", "CHECKPOINT_ID", "COMMIT", "VERIFY", "FILES/B"
+    );
+    for c in checkpoints {
+        let short_sha = &c.git_commit[..c.git_commit.len().min(8)];
+        let stats = format!("{}/{}", c.files_changed, c.diff_bytes);
+        let _ = writeln!(
+            out,
+            "{:<5} {:<32} {:<10} {:<8?} {:<10} {}",
+            c.seq, c.id, short_sha, c.verify_status, stats, c.intent_note
+        );
+    }
+    out.trim_end().to_string()
+}
+
+/// Formats [`CheckpointRollbackReport`] for human-readable output.
+#[must_use]
+pub fn format_rollback_human(report: &CheckpointRollbackReport) -> String {
+    let short_sha = &report.target_commit[..report.target_commit.len().min(10)];
+    let target = match report.target_seq {
+        Some(seq) => format!("checkpoint #{seq} ({short_sha})"),
+        None => format!("base commit ({short_sha})"),
+    };
+    format!(
+        "Rolled back session {} to {target} ({} file(s) updated)",
+        report.session_id, report.files_restored
+    )
+}
+
+/// Formats [`VerifyReport`] for human-readable output.
+#[must_use]
+pub fn format_verify_human(report: &VerifyReport) -> String {
+    let mut out = String::new();
+    let status = if report.passed { "PASSED" } else { "FAILED" };
+    let _ = writeln!(
+        out,
+        "Verify {} for session {} ({:.1} ms)",
+        status, report.session_id, report.duration_ms
+    );
+    for cmd in &report.commands_run {
+        let badge = if cmd.passed { "PASS" } else { "FAIL" };
+        let _ = writeln!(
+            out,
+            "  [{badge}] {} (exit={}, {:.1} ms)",
+            cmd.command, cmd.exit_code, cmd.duration_ms
+        );
+    }
+    if let Some(tail) = &report.stderr_tail {
+        let _ = writeln!(out, "\nOutput tail:\n{tail}");
+    }
+    if let Some(ref_id) = &report.full_ref {
+        let _ = writeln!(
+            out,
+            "\nFull log ref: {ref_id} (inspect via `ag output {ref_id}`)"
+        );
+    }
+    out.trim_end().to_string()
+}
+
+/// Formats [`PromoteReport`] for human-readable output.
+#[must_use]
+pub fn format_promote_human(report: &PromoteReport) -> String {
+    let short_sha = &report.promoted_commit[..report.promoted_commit.len().min(10)];
+    format!(
+        "Promoted session {} onto `{}` at commit {}\n  verify_status:    {:?}\n  worktree_removed: {}",
+        report.session_id,
+        report.target_branch,
+        short_sha,
+        report.verify_status,
+        report.worktree_removed
+    )
+}
+
+/// Formats [`OutputSliceReport`] for human-readable output.
+#[must_use]
+pub fn format_output_slice_human(report: &OutputSliceReport) -> String {
+    report.content.clone()
 }
 
 fn serialize_envelope<T: Serialize>(

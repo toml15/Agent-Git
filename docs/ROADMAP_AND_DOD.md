@@ -17,12 +17,12 @@ Implement strictly **one phase at a time** as a vertical, fully tested slice. Do
 
 ## Phase 1: Pure-CLI Core (Worktrees, Checkpoints, Verify Gate, Promote)
 **Goal:** A genuinely useful, standalone agent-native Git CLI with zero daemon required.
-- [ ] Implement `CoordBackend` trait + `DirectBackend` in `ag-core`.
-- [ ] `ag session start|list|discard`: Isolated Git worktrees under `.ag/worktrees/<id>/` + deterministic `AG_PORT_BASE`.
-- [ ] `ag checkpoint create|list|rollback`: Fast `gix`-backed snapshots under `refs/ag/checkpoints/<id>/<seq>` with intent metadata in SQLite.
-- [ ] `ag verify`: Executes configured `verify.commands` inside the session worktree, persists full logs into `output_blobs`, and returns bounded `stderr_tail` + `full_ref` (retrievable via `ag output <ref_id>`).
-- [ ] `ag promote`: Enforces verification gate (unless `verify_gate = false`), squashes/applies clean commit onto target branch, cleans up worktree.
-- [ ] Integration tests covering a full lifecycle: `init -> session start -> edit -> checkpoint -> verify (fail) -> rollback -> edit -> verify (pass) -> promote`.
+- [x] Implement `CoordBackend` trait + `DirectBackend` in `ag-core`.
+- [x] `ag session start|list|discard`: Isolated Git worktrees under `.ag/worktrees/<id>/` + deterministic `AG_PORT_BASE`.
+- [x] `ag checkpoint create|list|rollback`: Fast `gix`-backed snapshots under `refs/ag/checkpoints/<id>/<seq>` with intent metadata in SQLite.
+- [x] `ag verify`: Executes configured `verify.commands` inside the session worktree, persists full logs into `output_blobs`, and returns bounded `stderr_tail` + `full_ref` (retrievable via `ag output <ref_id>`).
+- [x] `ag promote`: Enforces verification gate (unless `verify_gate = false`), squashes/applies clean commit onto target branch, cleans up worktree.
+- [x] Integration tests covering a full lifecycle: `init -> session start -> edit -> checkpoint -> verify (fail) -> rollback -> edit -> verify (pass) -> promote`.
 - **DoD:** Cold-start for `ag session list` < 10 ms (release build); pure-CLI binary (`--no-default-features`) < 6 MB.
 
 ---

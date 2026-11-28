@@ -1,10 +1,15 @@
 //! @ag:role Synchronous domain engine for agent-git: Git discovery, SQLite WAL store, output budgeting, and diagnostics.
 //! @ag:gotcha Must remain 100% synchronous; NEVER depend on tokio or any async runtime.
 
+pub mod backend;
 pub mod doctor;
+pub mod git;
 pub mod output_budget;
 pub mod repo;
 pub mod store;
+pub mod verify;
+
+pub use backend::{CoordBackend, DirectBackend};
 
 use ag_types::{AgError, AgResult, CompileFeatures, DisabledReason};
 

@@ -86,7 +86,7 @@ impl From<OutputFormatArg> for OutputFormat {
     }
 }
 
-/// Phase 0 CLI subcommands.
+/// CLI subcommands (Phase 0 + Phase 1 pure-CLI core).
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Initialize `.ag/`, SQLite WAL state database, migrations, and `.git/info/exclude`.
@@ -101,6 +101,138 @@ pub enum Commands {
         /// Apply safe automated repairs (WAL checkpoint, prune expired blobs, clean stale socket).
         #[arg(long)]
         fix: bool,
+    },
+
+    /// Manage isolated agent worktree sessions (`start`, `list`, `discard`).
+    Session {
+        #[command(subcommand)]
+        action: SessionCommand,
+    },
+
+    /// Manage fast speculative checkpoints inside a session (`create`, `list`, `rollback`).
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointCommand,
+    },
+
+    /// Run configured verification commands inside a session worktree and persist full logs.
+    Verify {
+        /// Target active session ID (e.g. `ses_01J...`).
+        session_id: String,
+
+        /// Optional specific checkpoint ID to associate the verification result with.
+        #[arg(long)]
+        checkpoint: Option<String>,
+
+        /// Include the full verification log inline instead of bounded `stderr_tail`.
+        #[arg(long)]
+        full_log: bool,
+    },
+
+    /// Enforce verification gate and squash/apply a session as a clean commit onto a Git branch.
+    Promote {
+        /// Target active session ID (e.g. `ses_01J...`).
+        session_id: String,
+
+        /// Target Git branch to promote onto (defaults to host repository's current branch).
+        #[arg(short = 't', long = "target")]
+        target_branch: Option<String>,
+
+        /// Commit message for the clean squashed Git commit.
+        #[arg(short = 'm', long = "message")]
+        message: String,
+
+        /// Bypass the verification gate explicitly for this promotion.
+        #[arg(long)]
+        skip_verify: bool,
+    },
+
+    /// Retrieve bounded slices of persisted `output_blobs` stored on truncated or verify outputs.
+    Output {
+        /// Output blob reference ID (`out_01J...`).
+        ref_id: String,
+
+        /// Byte offset to start reading from.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+
+        /// Maximum number of bytes to return.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+/// Subcommands under `ag session`.
+#[derive(Debug, Subcommand)]
+pub enum SessionCommand {
+    /// Start a new isolated Git worktree session with deterministic `AG_PORT_BASE`.
+    Start {
+        /// Agent identifier owning this session.
+        #[arg(long)]
+        agent: String,
+
+        /// High-level goal or intent of this session.
+        #[arg(long)]
+        intent: String,
+
+        /// Optional model identifier for telemetry/audit metadata.
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Optional base Git revision (defaults to host `HEAD`).
+        #[arg(long)]
+        base: Option<String>,
+    },
+
+    /// List active sessions (or all historical sessions with `--all`).
+    List {
+        /// Include promoted and discarded sessions.
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Discard an active session and clean up its worktree and session ref.
+    Discard {
+        /// Session ID to discard.
+        session_id: String,
+    },
+}
+
+/// Subcommands under `ag checkpoint`.
+#[derive(Debug, Subcommand)]
+pub enum CheckpointCommand {
+    /// Snapshot the current session worktree into an immutable Git ref under `refs/ag/checkpoints/*`.
+    Create {
+        /// Target active session ID.
+        session_id: String,
+
+        /// Concise intent note describing this checkpoint.
+        #[arg(short = 'm', long = "intent", alias = "message")]
+        intent: String,
+    },
+
+    /// List all checkpoints created in a session.
+    List {
+        /// Session ID to inspect.
+        session_id: String,
+    },
+
+    /// Restore a session worktree and ref to a previous checkpoint or base commit.
+    Rollback {
+        /// Target active session ID.
+        session_id: String,
+
+        /// Target checkpoint sequence number (`0` rolls back to `base_commit`).
+        #[arg(long, conflicts_with_all = ["checkpoint", "to_base"])]
+        seq: Option<u32>,
+
+        /// Target checkpoint ULID (`chk_...`).
+        #[arg(long, conflicts_with_all = ["seq", "to_base"])]
+        checkpoint: Option<String>,
+
+        /// Roll back all the way to the session's `base_commit`.
+        #[arg(long, conflicts_with_all = ["seq", "checkpoint"])]
+        to_base: bool,
     },
 }
 
