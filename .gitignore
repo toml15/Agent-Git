@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# agent-git runtime artifacts (keep .ag/config.toml if committed intentionally)
+.ag/state.db
+.ag/state.db-wal
+.ag/state.db-shm
+.ag/daemon.sock
+.ag/daemon.pid
+.ag/worktrees/
+.ag/traces/

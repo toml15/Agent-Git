@@ -1,0 +1,43 @@
+# cargo-deny configuration — enforces docs/EFFICIENCY.md dependency hygiene
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Explicitly forbid heavy / unnecessary crates (see docs/EFFICIENCY.md)
+deny = [
+    { name = "openssl-sys", reason = "No TLS/OpenSSL needed for local IPC; keep binary small and portable." },
+    { name = "reqwest", reason = "No HTTP client needed in local agent-git." },
+    { name = "hyper", reason = "No HTTP stack needed; use UDS NDJSON IPC." },
+    { name = "actix-web", reason = "Too heavy for local daemon IPC." },
+    { name = "axum", reason = "Too heavy for local daemon IPC." },
+    { name = "diesel", reason = "Use lightweight rusqlite directly." },
+    { name = "sea-orm", reason = "Use lightweight rusqlite directly." },
+    { name = "git2", reason = "Prefer pure-Rust gix (gitoxide) unless explicitly approved." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

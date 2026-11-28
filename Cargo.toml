@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ag-types",
+    "crates/ag-core",
+    "crates/ag-daemon",
+    "crates/ag-mcp",
+    "crates/ag-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/<your-username>/agent-git"
+
+[workspace.dependencies]
+# Internal crates
+ag-types = { path = "crates/ag-types" }
+ag-core = { path = "crates/ag-core" }
+ag-daemon = { path = "crates/ag-daemon" }
+ag-mcp = { path = "crates/ag-mcp" }
+
+# Serialization & Config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+# Error handling & IDs
+thiserror = "2.0"
+ulid = "1.1"
+
+# CLI & Observability
+clap = { version = "4.5", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "ansi"] }
+
+# Storage & Git (strictly minimal features — see docs/EFFICIENCY.md)
+rusqlite = { version = "0.32", features = ["bundled"] }
+gix = { version = "0.68", default-features = false, features = ["index", "worktree-mutation", "revision", "blob-diff", "max-performance-safe"] }
+
+# Optional Async Runtime (ONLY for ag-daemon and ag-mcp; NEVER in ag-core/ag-types)
+tokio = { version = "1.42", default-features = false, features = ["rt", "net", "sync", "time", "io-util", "signal"] }
+
+# Optional AST Symbol Extraction (ONLY behind feature = "ast-leases")
+tree-sitter = "0.24"
+tree-sitter-rust = "0.23"
+
+# Dev / Testing
+tempfile = "3.14"
+criterion = "0.5"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

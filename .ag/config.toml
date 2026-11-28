@@ -1,0 +1,49 @@
+# Example project configuration for agent-git (`ag`)
+# Precedence: Defaults -> ~/.config/ag/config.toml -> .ag/config.toml -> AG_* env -> CLI flags
+
+[mode]
+backend = "auto"               # "auto" | "standalone" | "daemon"
+auto_spawn_daemon = false
+daemon_idle_timeout_s = 900
+socket_connect_timeout_ms = 50
+
+[features]
+worktrees = true
+checkpoints = true
+verify_gate = true
+leases = true
+ast_leases = false             # Enable for tree-sitter symbol-level leases & AST diff summaries
+comms = false                  # Enable for multi-agent event bus & conflict tickets
+shadow_merge = false           # Enable for speculative cross-worktree conflict checks
+repo_map = true                # Deterministic STRUCTURE.md / compact repo map generator
+metrics_collection = true
+
+[repo_map]
+output_path = "STRUCTURE.md"
+auto_update_on_promote = true  # Regenerate on promote to avoid parallel worktree conflicts
+verify_mode = "warn"           # "off" | "warn" | "strict"
+require_annotations = false    # true = flag source files missing @ag:role
+max_depth = 4
+split_threshold_files = 40
+include_ast_symbols = false
+
+[verify]
+commands = []                  # e.g. ["cargo test --quiet"]
+timeout_s = 300
+fail_fast = true
+
+[limits]
+max_active_worktrees = 8
+max_event_retention_days = 7
+sqlite_cache_kb = 4096
+conflict_ticket_max_rounds = 2
+broadcast_channel_capacity = 256
+max_output_bytes = 8192        # Hard cap for compact/MCP outputs (0 = unlimited)
+verify_log_tail_lines = 40
+
+[observability]
+verbosity = "warn"             # "off" | "error" | "warn" | "info" | "debug" | "trace"
+format = "human"               # "human" | "json" | "jsonl" | "compact"
+timing = false
+trace_export = "off"           # "off" | "jsonl" | "chrome-trace"
+trace_dir = ".ag/traces"
