@@ -6,11 +6,11 @@ Implement strictly **one phase at a time** as a vertical, fully tested slice. Do
 
 ## Phase 0: Workspace Foundation, Config & Observability Skeleton
 **Goal:** Buildable workspace, zero-overhead config/toggle engine, output budgeting, logging, and `ag doctor` skeleton.
-- [ ] Create all workspace crates (`ag-types`, `ag-core`, `ag-daemon`, `ag-mcp`, `ag-cli`) with minimal feature-gated `Cargo.toml` manifests (including `repo-map`).
-- [ ] Implement `Config` with full 5-layer precedence (`Default -> Global -> Repo -> Env -> CLI`), `[repo_map]` settings, `max_output_bytes`, and provenance tracking.
-- [ ] Implement `AgError` with deterministic exit codes (`0`..`8`) and `FeatureDisabled` contract.
-- [ ] Implement `stdout`/`stderr` stream separation, `--format human|json|compact`, `--max-tokens` / `--max-output-bytes` truncation wrapper, `-q`/`-v`/`-vv`/`-vvv`, `AG_LOG`, and `--timing`.
-- [ ] Implement `ag init` (creates `.ag/`, SQLite WAL DB + migrations incl. `output_blobs`, `.git/info/exclude` entry) and `ag doctor --config`.
+- [x] Create all workspace crates (`ag-types`, `ag-core`, `ag-daemon`, `ag-mcp`, `ag-cli`) with minimal feature-gated `Cargo.toml` manifests (including `repo-map`).
+- [x] Implement `Config` with full 5-layer precedence (`Default -> Global -> Repo -> Env -> CLI`), `[repo_map]` settings, `max_output_bytes`, and provenance tracking.
+- [x] Implement `AgError` with deterministic exit codes (`0`..`8`) and `FeatureDisabled` contract.
+- [x] Implement `stdout`/`stderr` stream separation, `--format human|json|compact`, `--max-tokens` / `--max-output-bytes` truncation wrapper, `-q`/`-v`/`-vv`/`-vvv`, `AG_LOG`, and `--timing`.
+- [x] Implement `ag init` (creates `.ag/`, SQLite WAL DB + migrations incl. `output_blobs`, `.git/info/exclude` entry) and `ag doctor --config`.
 - **DoD:** `cargo check --no-default-features` and `cargo test --all-features` pass; `ag doctor --config --format json` outputs valid JSON with zero log lines on `stdout`.
 
 ---

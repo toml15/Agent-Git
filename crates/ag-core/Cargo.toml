@@ -1,0 +1,30 @@
+[package]
+name = "ag-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+comms = []
+ast-leases = ["dep:tree-sitter", "dep:tree-sitter-rust"]
+shadow-merge = []
+analyze = []
+repo-map = []
+
+[dependencies]
+ag-types.workspace = true
+gix.workspace = true
+rusqlite.workspace = true
+tracing.workspace = true
+
+tree-sitter = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

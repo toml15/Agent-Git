@@ -1,0 +1,15 @@
+[package]
+name = "ag-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ag-core.workspace = true
+ag-types.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

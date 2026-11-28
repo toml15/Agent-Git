@@ -1,0 +1,40 @@
+[package]
+name = "ag-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ag"
+path = "src/main.rs"
+
+[features]
+default = ["daemon", "comms", "mcp", "ast-leases", "shadow-merge", "analyze", "repo-map"]
+daemon = ["dep:ag-daemon"]
+comms = ["ag-core/comms"]
+mcp = ["dep:ag-mcp"]
+ast-leases = ["ag-core/ast-leases"]
+shadow-merge = ["ag-core/shadow-merge"]
+analyze = ["ag-core/analyze"]
+repo-map = ["ag-core/repo-map"]
+
+[dependencies]
+ag-core.workspace = true
+ag-types.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+ag-daemon = { workspace = true, optional = true }
+ag-mcp = { workspace = true, optional = true }
+
+[dev-dependencies]
+gix.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
