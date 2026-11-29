@@ -20,10 +20,10 @@ categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 # Internal crates
-ag-types = { path = "crates/ag-types" }
-ag-core = { path = "crates/ag-core" }
-ag-daemon = { path = "crates/ag-daemon" }
-ag-mcp = { path = "crates/ag-mcp" }
+ag-types = { version = "0.1.0", path = "crates/ag-types" }
+ag-core = { version = "0.1.0", path = "crates/ag-core" }
+ag-daemon = { version = "0.1.0", path = "crates/ag-daemon" }
+ag-mcp = { version = "0.1.0", path = "crates/ag-mcp" }
 
 # Serialization & Config
 serde = { version = "1.0", features = ["derive"] }
