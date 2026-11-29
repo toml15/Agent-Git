@@ -1,7 +1,7 @@
 # Repository Structure
 
 <!-- ag:auto:start section="header" -->
-Branch: `main` | Commit: `84c0272` | Tracked files: `42`
+Branch: `main` | Commit: `4f6159f` | Tracked files: `55`
 <!-- ag:auto:end -->
 
 <!-- ag:auto:start section="tree" -->
@@ -15,6 +15,7 @@ Branch: `main` | Commit: `84c0272` | Tracked files: `42`
 AGENTS.md
 Cargo.lock
 Cargo.toml
+STRUCTURE.md
 crates/
   ag-cli/
     Cargo.toml
@@ -27,13 +28,17 @@ crates/
     tests/
       phase0_cli.rs
       phase1_lifecycle.rs
+      phase2_features.rs
   ag-core/
     Cargo.toml
     src/
+      analytics/
+      ast/
       backend.rs
       doctor.rs
       git/
       lib.rs
+      map/
       output_budget.rs
       repo.rs
       store/
@@ -63,18 +68,27 @@ docs/
   EFFICIENCY.md
   OBSERVABILITY.md
   ROADMAP_AND_DOD.md
+  structure/
+    .ag.md
+    crates-ag-cli.md
+    crates-ag-core.md
+    crates-ag-daemon.md
+    crates-ag-mcp.md
+    crates-ag-types.md
+    docs.md
+    root.md
 rust-toolchain.toml
 ```
 
 ### Area Indexes
 - [`docs/structure/.ag.md`](docs/structure/.ag.md) (1 files)
-- [`docs/structure/crates-ag-cli.md`](docs/structure/crates-ag-cli.md) (8 files)
-- [`docs/structure/crates-ag-core.md`](docs/structure/crates-ag-core.md) (10 files)
+- [`docs/structure/crates-ag-cli.md`](docs/structure/crates-ag-cli.md) (9 files)
+- [`docs/structure/crates-ag-core.md`](docs/structure/crates-ag-core.md) (13 files)
 - [`docs/structure/crates-ag-daemon.md`](docs/structure/crates-ag-daemon.md) (2 files)
 - [`docs/structure/crates-ag-mcp.md`](docs/structure/crates-ag-mcp.md) (2 files)
 - [`docs/structure/crates-ag-types.md`](docs/structure/crates-ag-types.md) (7 files)
-- [`docs/structure/docs.md`](docs/structure/docs.md) (6 files)
-- [`docs/structure/root.md`](docs/structure/root.md) (6 files)
+- [`docs/structure/docs.md`](docs/structure/docs.md) (14 files)
+- [`docs/structure/root.md`](docs/structure/root.md) (7 files)
 
 ### Ignored File Groups
 - `.ag/ (agent-git runtime)`: 1

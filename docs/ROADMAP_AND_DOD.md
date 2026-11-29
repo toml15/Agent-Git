@@ -43,11 +43,11 @@ Implement strictly **one phase at a time** as a vertical, fully tested slice. Do
 
 ## Phase 3: Optional Rust Daemon, Live Push & Shadow-Merging
 **Goal:** Real-time multi-agent coordination with automatic background conflict detection.
-- [ ] `ag-daemon`: Single-threaded `tokio` server on `.ag/daemon.sock` with PID flock and idle auto-shutdown (`daemon_idle_timeout_s`).
-- [ ] `DaemonBackend`: Synchronous UDS NDJSON JSON-RPC client inside `ag-cli` (no `tokio` runtime spun up on CLI side).
-- [ ] Auto-detect switching in `ag-cli` (`auto` | `standalone` | `daemon`) + `ag daemon start|stop|status`.
-- [ ] Live `tokio::sync::broadcast` event push (`ag bus poll --follow`) and real-time lease collision alerts.
-- [ ] `feature = "shadow-merge"`: Background worker running in-memory tree merge checks across active worktrees on every checkpoint, auto-opening `conflict_tickets` on overlap.
+- [x] `ag-daemon`: Single-threaded `tokio` server on `.ag/daemon.sock` with PID flock and idle auto-shutdown (`daemon_idle_timeout_s`).
+- [x] `DaemonBackend`: Synchronous UDS NDJSON JSON-RPC client inside `ag-cli` (no `tokio` runtime spun up on CLI side).
+- [x] Auto-detect switching in `ag-cli` (`auto` | `standalone` | `daemon`) + `ag daemon start|stop|status`.
+- [x] Live `tokio::sync::broadcast` event push (`ag bus poll --follow`) and real-time lease collision alerts.
+- [x] `feature = "shadow-merge"`: Background worker running in-memory tree merge checks across active worktrees on every checkpoint, auto-opening `conflict_tickets` on overlap.
 - **DoD:** Daemon idle RSS < 15 MB with 4 connected clients; stopping the daemon seamlessly falls back to `DirectBackend` in `auto` mode.
 
 ---

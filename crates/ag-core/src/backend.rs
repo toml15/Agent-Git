@@ -1,6 +1,7 @@
 //! @ag:role `CoordBackend` trait and synchronous `DirectBackend` orchestrating sessions, checkpoints, maps, leases, comms, verify, promote, and analytics.
 //! @ag:gotcha Must stay 100% synchronous and enforce compile-time + runtime feature gates (`FeatureDisabled` exit code 6).
 
+use ag_types::ShadowMergeReport;
 #[cfg(feature = "repo-map")]
 use ag_types::VerifyCommandResult;
 use ag_types::{
@@ -163,6 +164,12 @@ pub trait CoordBackend {
     /// # Errors
     /// Returns [`AgError::FeatureDisabled`] (`6`) when `analyze` is not compiled in, or storage errors.
     fn analyze(&self, session_id: Option<&str>) -> AgResult<AnalyzeReport>;
+
+    /// Runs in-memory 3-way shadow-merge conflict checks across active session worktrees (`ag check-conflicts`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `shadow-merge` is disabled, or Git/storage errors.
+    fn check_conflicts(&self, session_id: Option<&str>) -> AgResult<ShadowMergeReport>;
 }
 
 /// Zero-overhead synchronous coordination backend talking directly to `gix` and SQLite WAL.
@@ -996,6 +1003,31 @@ impl CoordBackend for DirectBackend {
                 "analyze",
                 ag_types::DisabledReason::CompileTime,
                 "Rebuild `ag` with Cargo feature `analyze` enabled.",
+            ))
+        }
+    }
+
+    fn check_conflicts(&self, session_id: Option<&str>) -> AgResult<ShadowMergeReport> {
+        ensure_feature_enabled(
+            "shadow_merge",
+            cfg!(feature = "shadow-merge"),
+            self.config.features.shadow_merge,
+            "features.shadow_merge",
+            "shadow-merge",
+        )?;
+
+        #[cfg(feature = "shadow-merge")]
+        {
+            let store = self.open_initialized_store()?;
+            crate::shadow::run_shadow_merge_check(&self.repo_ctx, &self.config, &store, session_id)
+        }
+        #[cfg(not(feature = "shadow-merge"))]
+        {
+            let _ = session_id;
+            Err(AgError::feature_disabled(
+                "shadow_merge",
+                ag_types::DisabledReason::CompileTime,
+                "Rebuild `ag` with Cargo feature `shadow-merge` enabled.",
             ))
         }
     }

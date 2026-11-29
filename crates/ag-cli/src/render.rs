@@ -8,8 +8,10 @@ use ag_types::{
     CheckpointRollbackReport, CommandErrorPayload, CommandOutput, Config, ConflictTicket,
     DiffReport, DoctorReport, InitReport, Lease, LeaseClaimReport, LeaseReleaseReport, MapReport,
     OutputBudget, OutputFormat, OutputSliceReport, PhaseTimings, PromoteReport, Session,
-    SessionDiscardReport, SessionStartReport, StatsReport, VerifyReport,
+    SessionDiscardReport, SessionStartReport, ShadowMergeReport, StatsReport, VerifyReport,
 };
+#[cfg(feature = "daemon")]
+use ag_types::{DaemonActionReport, DaemonStatusReport};
 use serde::Serialize;
 use serde_json::json;
 use std::fmt::Write as _;
@@ -665,6 +667,82 @@ pub fn format_analyze_human(report: &AnalyzeReport) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// Formats [`ShadowMergeReport`] for human-readable output.
+#[must_use]
+pub fn format_shadow_merge_human(report: &ShadowMergeReport) -> String {
+    let mut out = format!(
+        "Shadow-merge checked {} session(s) ({} pair(s)): {} conflict(s)",
+        report.sessions_checked,
+        report.pairs_checked,
+        report.conflicts.len()
+    );
+    for c in &report.conflicts {
+        let syms = if c.symbols.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", c.symbols.join(", "))
+        };
+        let tkt = c
+            .ticket_id
+            .as_deref()
+            .map_or(String::new(), |id| format!(" ticket={id}"));
+        let _ = write!(
+            out,
+            "\n  CONFLICT {} between {} and {}{syms}{tkt}",
+            c.file_path, c.session_a, c.session_b
+        );
+    }
+    out
+}
+
+/// Formats [`DaemonStatusReport`] for human-readable output.
+#[cfg(feature = "daemon")]
+#[must_use]
+pub fn format_daemon_status_human(report: &DaemonStatusReport) -> String {
+    if report.running {
+        format!(
+            "Daemon RUNNING (pid={}, uptime={}s, clients={}, shadow_merge={}, idle_timeout={}s)\n  endpoint: {}",
+            report.pid.unwrap_or(0),
+            report.uptime_s.unwrap_or(0),
+            report.connected_clients.unwrap_or(0),
+            report.shadow_merge_enabled,
+            report.idle_timeout_s,
+            report.endpoint
+        )
+    } else {
+        format!("Daemon STOPPED\n  endpoint: {}", report.endpoint)
+    }
+}
+
+/// Formats [`DaemonActionReport`] for human-readable output.
+#[cfg(feature = "daemon")]
+#[must_use]
+pub fn format_daemon_action_human(report: &DaemonActionReport) -> String {
+    format!(
+        "Daemon {}: {} (running={}, pid={:?})\n  endpoint: {}",
+        report.action, report.message, report.running, report.pid, report.endpoint
+    )
+}
+
+/// Emits a single streamed [`BusEvent`] line immediately to `stdout` for `ag bus poll --follow`.
+///
+/// # Errors
+/// Returns [`AgError::Serialization`] or [`AgError::Io`] on write failure.
+pub fn emit_stream_event(ev: &BusEvent, format: OutputFormat) -> AgResult<()> {
+    let line = match format {
+        OutputFormat::Human => format!(
+            "#{} [{}] from {}: {}",
+            ev.seq, ev.topic, ev.sender_session, ev.payload_json
+        ),
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Compact => {
+            serde_json::to_string(ev).map_err(|err| AgError::Serialization {
+                message: err.to_string(),
+            })?
+        }
+    };
+    write_stdout_line(&line)
 }
 
 fn serialize_envelope<T: Serialize>(

@@ -11,6 +11,8 @@ pub mod git;
 pub mod map;
 pub mod output_budget;
 pub mod repo;
+#[cfg(feature = "shadow-merge")]
+pub mod shadow;
 pub mod store;
 pub mod verify;
 

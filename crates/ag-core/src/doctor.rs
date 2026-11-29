@@ -229,33 +229,43 @@ pub fn run_doctor(
         });
     }
 
-    // Check daemon socket / pid staleness
+    // Check daemon lock / socket / pid staleness
     let sock_path = ctx.ag_dir.join("daemon.sock");
     let pid_path = ctx.ag_dir.join("daemon.pid");
-    if sock_path.exists() && !pid_path.exists() {
-        if opts.apply_fix && std::fs::remove_file(&sock_path).is_ok() {
-            fixes_applied.push(format!("Removed stale socket {}", sock_path.display()));
+    let lock_path = ctx.ag_dir.join("daemon.lock");
+    let lock_held = is_daemon_lock_held(&lock_path);
+
+    if lock_held {
+        checks.push(DoctorCheck {
+            name: "daemon".to_string(),
+            status: CheckStatus::Ok,
+            message: format!("Daemon lock active at {}", lock_path.display()),
+            hint: None,
+        });
+    } else if sock_path.exists() || pid_path.exists() {
+        if opts.apply_fix {
+            if sock_path.exists() && std::fs::remove_file(&sock_path).is_ok() {
+                fixes_applied.push(format!("Removed stale socket {}", sock_path.display()));
+            }
+            if pid_path.exists() && std::fs::remove_file(&pid_path).is_ok() {
+                fixes_applied.push(format!("Removed stale PID file {}", pid_path.display()));
+            }
             checks.push(DoctorCheck {
                 name: "daemon".to_string(),
                 status: CheckStatus::Ok,
-                message: "Removed stale daemon socket".to_string(),
+                message: "Cleaned stale daemon socket/PID files".to_string(),
                 hint: None,
             });
         } else {
             checks.push(DoctorCheck {
                 name: "daemon".to_string(),
                 status: CheckStatus::Warn,
-                message: "Stale `.ag/daemon.sock` found without `.ag/daemon.pid`".to_string(),
-                hint: Some("Run `ag doctor --fix` to clean stale daemon socket.".to_string()),
+                message:
+                    "Stale `.ag/daemon.sock` or `.ag/daemon.pid` found with no live daemon lock"
+                        .to_string(),
+                hint: Some("Run `ag doctor --fix` to clean stale daemon files.".to_string()),
             });
         }
-    } else if pid_path.exists() {
-        checks.push(DoctorCheck {
-            name: "daemon".to_string(),
-            status: CheckStatus::Ok,
-            message: format!("Daemon PID file present at {}", pid_path.display()),
-            hint: None,
-        });
     } else {
         checks.push(DoctorCheck {
             name: "daemon".to_string(),
@@ -344,6 +354,27 @@ pub fn run_doctor(
 
 fn file_len_or_zero(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
+fn is_daemon_lock_held(lock_path: &Path) -> bool {
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
 }
 
 #[cfg(test)]

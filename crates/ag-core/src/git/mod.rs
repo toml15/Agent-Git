@@ -437,6 +437,26 @@ pub fn promote_session_to_branch(
     Ok((promoted_oid.to_string(), map_updated))
 }
 
+/// Reads all blobs from a specific commit's tree into a POSIX-keyed map (pure in-memory `gix` read).
+///
+/// # Errors
+/// Returns [`AgError::Git`] on commit/tree/blob lookup failure.
+pub fn read_commit_tree_blobs(
+    repo_root: &Path,
+    commit_sha: &str,
+) -> AgResult<BTreeMap<String, Vec<u8>>> {
+    let repo = open_repo_fast(repo_root)?;
+    let oid = parse_oid(commit_sha)?;
+    let tree_id = commit_tree_id(&repo, oid)?;
+    let map = flatten_tree(&repo, tree_id)?;
+    let mut out = BTreeMap::new();
+    for (path, (_, blob_oid)) in map {
+        let blob = repo.find_blob(blob_oid).map_err(map_gix_err)?;
+        out.insert(path, blob.data.clone());
+    }
+    Ok(out)
+}
+
 /// Reads all tracked files from `HEAD^{tree}` in-process via `gix` (falls back to worktree scan if unborn).
 ///
 /// # Errors

@@ -1,5 +1,5 @@
-//! @ag:role Entry point for the single all-in-one `ag` binary with pure sync fast-path, telemetry, and trace export.
-//! @ag:gotcha Never spin up a tokio runtime in the CLI fast-path and never print diagnostics to stdout.
+//! @ag:role Entry point for the single all-in-one `ag` binary with pure sync fast-path, dual-mode daemon dispatch, telemetry, and trace export.
+//! @ag:gotcha Never spin up a tokio runtime in normal CLI client commands; only `__daemon-internal` initializes `tokio`.
 
 mod backend;
 mod cli;
@@ -19,11 +19,12 @@ use ag_types::{
 use clap::Parser;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::backend::Backend;
 use crate::cli::{
-    BusCommand, CheckpointCommand, Cli, Commands, LeaseCommand, SessionCommand, TicketCommand,
+    BusCommand, CheckpointCommand, Cli, Commands, DaemonCommand, LeaseCommand, SessionCommand,
+    TicketCommand,
 };
 use crate::render::{EmitStats, RenderContext};
 
@@ -120,6 +121,41 @@ fn run(cli: &Cli) -> ExitCode {
             &mut timings,
             total_start,
         ),
+        Commands::Daemon { action } => {
+            let Some(ctx) = repo_ctx else {
+                let err = AgError::NotAGitRepo {
+                    path: start_dir.display().to_string(),
+                };
+                timings.record("total", total_start.elapsed());
+                render::emit_error(
+                    command_name,
+                    "direct",
+                    &err,
+                    format,
+                    &timings,
+                    resolved.config.observability.timing,
+                );
+                trace_guard.flush();
+                return err.exit_code();
+            };
+            handle_daemon_command(
+                action,
+                command_name,
+                &ctx,
+                &resolved.config,
+                format,
+                budget,
+                &mut timings,
+                total_start,
+            )
+        }
+        Commands::DaemonInternal => {
+            let Some(ctx) = repo_ctx else {
+                trace_guard.flush();
+                return ExitCode::RepoNotInitialized;
+            };
+            handle_daemon_internal(ctx, resolved.config)
+        }
         _ => {
             let Some(ctx) = repo_ctx else {
                 let err = AgError::NotAGitRepo {
@@ -152,6 +188,227 @@ fn run(cli: &Cli) -> ExitCode {
 
     trace_guard.flush();
     exit_code
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn handle_daemon_command(
+    action: &DaemonCommand,
+    command_name: &str,
+    ctx: &RepoContext,
+    config: &Config,
+    format: OutputFormat,
+    budget: OutputBudget,
+    timings: &mut PhaseTimings,
+    total_start: Instant,
+) -> ExitCode {
+    #[cfg(not(feature = "daemon"))]
+    {
+        let _ = (action, ctx, budget);
+        let err = AgError::feature_disabled(
+            "daemon",
+            ag_types::DisabledReason::CompileTime,
+            "Rebuild `ag` with Cargo feature `daemon` enabled.",
+        );
+        timings.record("total", total_start.elapsed());
+        render::emit_error(
+            command_name,
+            "direct",
+            &err,
+            format,
+            timings,
+            config.observability.timing,
+        );
+        err.exit_code()
+    }
+
+    #[cfg(feature = "daemon")]
+    {
+        let cmd_start = Instant::now();
+        let db_path = &ctx.db_path;
+        let endpoint = ag_daemon::endpoint_for_repo(&ctx.ag_dir);
+
+        match action {
+            DaemonCommand::Start => {
+                if !ctx.db_path.is_file() {
+                    let err = AgError::RepoNotInitialized {
+                        repo_root: ctx.repo_root.display().to_string(),
+                    };
+                    timings.record("total", total_start.elapsed());
+                    render::emit_error(
+                        command_name,
+                        "direct",
+                        &err,
+                        format,
+                        timings,
+                        config.observability.timing,
+                    );
+                    return err.exit_code();
+                }
+                if let Some(client) = ag_daemon::DaemonBackend::probe(
+                    &ctx.ag_dir,
+                    config.mode.socket_connect_timeout_ms,
+                ) {
+                    let status = client.ping().ok();
+                    let report = ag_types::DaemonActionReport {
+                        action: "start".to_string(),
+                        running: true,
+                        pid: status.and_then(|s| s.pid),
+                        endpoint,
+                        message: "daemon is already running".to_string(),
+                    };
+                    return finish_result(
+                        Ok(report),
+                        render::format_daemon_action_human,
+                        command_name,
+                        "daemon",
+                        None,
+                        config,
+                        db_path,
+                        format,
+                        budget,
+                        timings,
+                        cmd_start,
+                        total_start,
+                    );
+                }
+
+                let _ = ag_daemon::cleanup_stale_files(&ctx.ag_dir);
+                let start_res = crate::backend::spawn_detached_daemon(&ctx.repo_root)
+                    .and_then(|()| crate::backend::wait_for_daemon_ready(&ctx.ag_dir, 4000))
+                    .and_then(|client| client.ping())
+                    .map(|status| ag_types::DaemonActionReport {
+                        action: "start".to_string(),
+                        running: status.running,
+                        pid: status.pid,
+                        endpoint: status.endpoint,
+                        message: "daemon started".to_string(),
+                    });
+
+                finish_result(
+                    start_res,
+                    render::format_daemon_action_human,
+                    command_name,
+                    "daemon",
+                    None,
+                    config,
+                    db_path,
+                    format,
+                    budget,
+                    timings,
+                    cmd_start,
+                    total_start,
+                )
+            }
+            DaemonCommand::Stop => {
+                let stop_res = if let Some(client) = ag_daemon::DaemonBackend::probe(
+                    &ctx.ag_dir,
+                    config.mode.socket_connect_timeout_ms,
+                ) {
+                    let pid = client.ping().ok().and_then(|s| s.pid);
+                    let _ = client.shutdown();
+                    // Wait briefly until lock is released and socket removed
+                    let deadline = Instant::now() + Duration::from_millis(1500);
+                    while Instant::now() < deadline && ag_daemon::is_lock_held(&ctx.ag_dir) {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    let _ = ag_daemon::cleanup_stale_files(&ctx.ag_dir);
+                    Ok(ag_types::DaemonActionReport {
+                        action: "stop".to_string(),
+                        running: false,
+                        pid,
+                        endpoint,
+                        message: "daemon stopped".to_string(),
+                    })
+                } else {
+                    let _ = ag_daemon::cleanup_stale_files(&ctx.ag_dir);
+                    Ok(ag_types::DaemonActionReport {
+                        action: "stop".to_string(),
+                        running: false,
+                        pid: None,
+                        endpoint,
+                        message: "daemon was not running".to_string(),
+                    })
+                };
+
+                finish_result(
+                    stop_res,
+                    render::format_daemon_action_human,
+                    command_name,
+                    "direct",
+                    None,
+                    config,
+                    db_path,
+                    format,
+                    budget,
+                    timings,
+                    cmd_start,
+                    total_start,
+                )
+            }
+            DaemonCommand::Status => {
+                let status = if let Some(client) = ag_daemon::DaemonBackend::probe(
+                    &ctx.ag_dir,
+                    config.mode.socket_connect_timeout_ms,
+                ) {
+                    client
+                        .ping()
+                        .unwrap_or_else(|_| ag_types::DaemonStatusReport {
+                            running: false,
+                            pid: None,
+                            endpoint: endpoint.clone(),
+                            uptime_s: None,
+                            connected_clients: None,
+                            shadow_merge_enabled: false,
+                            idle_timeout_s: config.mode.daemon_idle_timeout_s,
+                        })
+                } else {
+                    ag_types::DaemonStatusReport {
+                        running: false,
+                        pid: ag_daemon::read_pid_info(&ctx.ag_dir)
+                            .filter(|_| ag_daemon::is_lock_held(&ctx.ag_dir))
+                            .map(|p| p.pid),
+                        endpoint,
+                        uptime_s: None,
+                        connected_clients: None,
+                        shadow_merge_enabled: cfg!(feature = "shadow-merge")
+                            && config.features.shadow_merge,
+                        idle_timeout_s: config.mode.daemon_idle_timeout_s,
+                    }
+                };
+
+                let backend_label = if status.running { "daemon" } else { "direct" };
+                finish_result(
+                    Ok(status),
+                    render::format_daemon_status_human,
+                    command_name,
+                    backend_label,
+                    None,
+                    config,
+                    db_path,
+                    format,
+                    budget,
+                    timings,
+                    cmd_start,
+                    total_start,
+                )
+            }
+        }
+    }
+}
+
+fn handle_daemon_internal(ctx: RepoContext, config: Config) -> ExitCode {
+    #[cfg(feature = "daemon")]
+    {
+        match ag_daemon::run_daemon_server(ctx, config) {
+            Ok(()) => ExitCode::Ok,
+            Err(err) => err.exit_code(),
+        }
+    }
+    #[cfg(not(feature = "daemon"))]
+    {
+        let _ = (ctx, config);
+        ExitCode::FeatureDisabled
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -592,24 +849,39 @@ fn dispatch_backend_command(
                 since,
                 topics,
                 limit,
-            } => finish_result(
-                backend.bus_poll(BusPollRequest {
-                    since_seq: *since,
-                    topics: topics.clone(),
-                    limit: *limit,
-                }),
-                render::format_bus_poll_human,
-                command_name,
-                backend_name,
-                session_hint,
-                config,
-                &db_path,
-                format,
-                budget,
-                timings,
-                cmd_start,
-                total_start,
-            ),
+                follow,
+                max_events,
+            } => {
+                if *follow {
+                    return handle_bus_follow(
+                        &backend,
+                        *since,
+                        topics,
+                        *max_events,
+                        format,
+                        config,
+                        timings,
+                    );
+                }
+                finish_result(
+                    backend.bus_poll(BusPollRequest {
+                        since_seq: *since,
+                        topics: topics.clone(),
+                        limit: *limit,
+                    }),
+                    render::format_bus_poll_human,
+                    command_name,
+                    backend_name,
+                    session_hint,
+                    config,
+                    &db_path,
+                    format,
+                    budget,
+                    timings,
+                    cmd_start,
+                    total_start,
+                )
+            }
         },
         Commands::Ticket { action } => match action {
             TicketCommand::Open {
@@ -741,7 +1013,107 @@ fn dispatch_backend_command(
             cmd_start,
             total_start,
         ),
-        Commands::Init | Commands::Doctor { .. } => ExitCode::GeneralError,
+        Commands::CheckConflicts { session } => finish_result(
+            backend.check_conflicts(session.as_deref()),
+            render::format_shadow_merge_human,
+            command_name,
+            backend_name,
+            session.as_deref(),
+            config,
+            &db_path,
+            format,
+            budget,
+            timings,
+            cmd_start,
+            total_start,
+        ),
+        Commands::Init
+        | Commands::Doctor { .. }
+        | Commands::Daemon { .. }
+        | Commands::DaemonInternal => ExitCode::GeneralError,
+    }
+}
+
+fn handle_bus_follow(
+    backend: &Backend,
+    since_seq: i64,
+    topics: &[String],
+    max_events: usize,
+    format: OutputFormat,
+    config: &Config,
+    timings: &PhaseTimings,
+) -> ExitCode {
+    let stream_fmt = match format {
+        OutputFormat::Human => OutputFormat::Human,
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Compact => OutputFormat::Jsonl,
+    };
+
+    match backend {
+        #[cfg(feature = "daemon")]
+        Backend::Daemon(client) => {
+            match client.follow_bus(since_seq, topics, max_events, |ev| {
+                render::emit_stream_event(&ev, stream_fmt)?;
+                Ok(true)
+            }) {
+                Ok(()) => ExitCode::Ok,
+                Err(err) => {
+                    render::emit_error(
+                        "bus.poll",
+                        "daemon",
+                        &err,
+                        format,
+                        timings,
+                        config.observability.timing,
+                    );
+                    err.exit_code()
+                }
+            }
+        }
+        Backend::Direct(direct) => {
+            // Graceful pull-based fallback when no daemon is running
+            let mut cursor = since_seq;
+            let mut emitted = 0usize;
+            loop {
+                match direct.bus_poll(BusPollRequest {
+                    since_seq: cursor,
+                    topics: topics.to_vec(),
+                    limit: 50,
+                }) {
+                    Ok(poll) => {
+                        for ev in poll.events {
+                            cursor = cursor.max(ev.seq);
+                            if let Err(err) = render::emit_stream_event(&ev, stream_fmt) {
+                                render::emit_error(
+                                    "bus.poll",
+                                    "direct",
+                                    &err,
+                                    format,
+                                    timings,
+                                    config.observability.timing,
+                                );
+                                return err.exit_code();
+                            }
+                            emitted += 1;
+                            if max_events > 0 && emitted >= max_events {
+                                return ExitCode::Ok;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    Err(err) => {
+                        render::emit_error(
+                            "bus.poll",
+                            "direct",
+                            &err,
+                            format,
+                            timings,
+                            config.observability.timing,
+                        );
+                        return err.exit_code();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -840,7 +1212,7 @@ fn maybe_record_metric(
     command: &str,
     backend: &str,
     session_id: Option<&str>,
-    elapsed: std::time::Duration,
+    elapsed: Duration,
     exit_code: ExitCode,
     stats: EmitStats,
 ) {
@@ -956,7 +1328,32 @@ fn handle_doctor(
 ) -> ExitCode {
     let cmd_start = Instant::now();
     match run_doctor(start_dir, resolved, compiled_features(), opts) {
-        Ok(report) => {
+        Ok(mut report) => {
+            // Enrich daemon check with live IPC responsiveness when compiled with `daemon`
+            #[cfg(feature = "daemon")]
+            if let Some(ctx) = repo_ctx {
+                if let Some(client) = ag_daemon::DaemonBackend::probe(
+                    &ctx.ag_dir,
+                    resolved.config.mode.socket_connect_timeout_ms,
+                ) {
+                    if let Ok(status) = client.ping() {
+                        if let Some(check) = report.checks.iter_mut().find(|c| c.name == "daemon") {
+                            check.status = ag_types::CheckStatus::Ok;
+                            check.message = format!(
+                                "Daemon responsive (pid={}, uptime={}s, clients={}, endpoint={})",
+                                status.pid.unwrap_or(0),
+                                status.uptime_s.unwrap_or(0),
+                                status.connected_clients.unwrap_or(0),
+                                status.endpoint
+                            );
+                            check.hint = None;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "daemon"))]
+            let _ = &mut report;
+
             timings.record("doctor", cmd_start.elapsed());
             timings.record("total", total_start.elapsed());
 
@@ -1045,7 +1442,10 @@ fn command_session_id(command: &Commands) -> Option<&str> {
         Commands::Ticket {
             action: TicketCommand::Open { session_a, .. },
         } => Some(session_a.as_str()),
-        Commands::Analyze { session_id } => session_id.as_deref(),
+        Commands::Analyze { session_id }
+        | Commands::CheckConflicts {
+            session: session_id,
+        } => session_id.as_deref(),
         _ => None,
     }
 }
@@ -1087,6 +1487,13 @@ const fn command_label(command: &Commands) -> &'static str {
         },
         Commands::Stats { .. } => "stats",
         Commands::Analyze { .. } => "analyze",
+        Commands::CheckConflicts { .. } => "shadow.check",
+        Commands::Daemon { action } => match action {
+            DaemonCommand::Start => "daemon.start",
+            DaemonCommand::Stop => "daemon.stop",
+            DaemonCommand::Status => "daemon.status",
+        },
+        Commands::DaemonInternal => "daemon.serve",
     }
 }
 

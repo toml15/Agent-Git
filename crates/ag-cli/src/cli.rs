@@ -220,6 +220,35 @@ pub enum Commands {
         /// Optional session ID to focus the post-mortem on.
         session_id: Option<String>,
     },
+
+    /// Run in-memory 3-way shadow-merge conflict checks across active session worktrees (`feature = "shadow-merge"`).
+    #[command(name = "check-conflicts")]
+    CheckConflicts {
+        /// Optional session ID to scope pairwise conflict checks to.
+        #[arg(long)]
+        session: Option<String>,
+    },
+
+    /// Manage the optional local coordination daemon (`start`, `stop`, `status`; `feature = "daemon"`).
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
+
+    /// Hidden internal entrypoint invoked when spawning the background daemon process.
+    #[command(name = "__daemon-internal", hide = true)]
+    DaemonInternal,
+}
+
+/// Subcommands under `ag daemon`.
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Start the local background coordination daemon (idempotent if already running).
+    Start,
+    /// Gracefully stop the running local daemon.
+    Stop,
+    /// Show live daemon status, PID, endpoint, uptime, and connected client count.
+    Status,
 }
 
 /// Subcommands under `ag lease`.
@@ -293,7 +322,7 @@ pub enum BusCommand {
         checkpoint_ref: Option<String>,
     },
 
-    /// Poll cursor-paginated events strictly after `--since <seq>`.
+    /// Poll cursor-paginated events strictly after `--since <seq>` (or stream live with `--follow`).
     Poll {
         /// Cursor sequence number (`0` starts from the beginning).
         #[arg(long, default_value_t = 0)]
@@ -306,6 +335,14 @@ pub enum BusCommand {
         /// Maximum number of events returned per poll.
         #[arg(long, default_value_t = 50)]
         limit: usize,
+
+        /// Stream live events as NDJSON/JSONL on stdout (push via daemon, or SQLite poll fallback in direct mode).
+        #[arg(long)]
+        follow: bool,
+
+        /// Optional cap on streamed events when `--follow` is active (`0` = stream indefinitely).
+        #[arg(long = "max-events", default_value_t = 0)]
+        max_events: usize,
     },
 }
 

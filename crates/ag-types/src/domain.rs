@@ -559,3 +559,52 @@ pub struct AnalyzeReport {
     pub tickets_resolved: u64,
     pub tickets_escalated: u64,
 }
+
+/// Single overlapping file conflict detected across two active session worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowConflict {
+    pub session_a: String,
+    pub session_b: String,
+    pub file_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
+}
+
+/// Result of running in-memory 3-way shadow-merge conflict checks across active sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowMergeReport {
+    pub sessions_checked: usize,
+    pub pairs_checked: usize,
+    pub conflicts: Vec<ShadowConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets_opened: Vec<String>,
+    pub alerts_published: usize,
+}
+
+/// Live status information returned by `ag daemon status` and `daemon.ping`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatusReport {
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uptime_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connected_clients: Option<u64>,
+    pub shadow_merge_enabled: bool,
+    pub idle_timeout_s: u64,
+}
+
+/// Result returned by `ag daemon start` or `ag daemon stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonActionReport {
+    pub action: String,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub endpoint: String,
+    pub message: String,
+}
