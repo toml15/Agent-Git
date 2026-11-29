@@ -9,6 +9,7 @@ use ag_types::{
     DiffReport, DoctorReport, InitReport, Lease, LeaseClaimReport, LeaseReleaseReport, MapReport,
     OutputBudget, OutputFormat, OutputSliceReport, PhaseTimings, PromoteReport, Session,
     SessionDiscardReport, SessionStartReport, ShadowMergeReport, StatsReport, VerifyReport,
+    WorkspaceSyncReport,
 };
 #[cfg(feature = "daemon")]
 use ag_types::{DaemonActionReport, DaemonStatusReport};
@@ -724,6 +725,27 @@ pub fn format_daemon_action_human(report: &DaemonActionReport) -> String {
         "Daemon {}: {} (running={}, pid={:?})\n  endpoint: {}",
         report.action, report.message, report.running, report.pid, report.endpoint
     )
+}
+
+/// Formats [`WorkspaceSyncReport`] for human-readable output.
+#[must_use]
+pub fn format_workspace_sync_human(report: &WorkspaceSyncReport) -> String {
+    let short_sha = &report.peer_commit[..report.peer_commit.len().min(10)];
+    if report.merged_cleanly {
+        format!(
+            "Synced session {} cleanly with {} ({} file(s) updated)",
+            report.session_id, short_sha, report.files_updated
+        )
+    } else {
+        format!(
+            "Synced session {} with {} ({} file(s) updated, {} conflict(s): {})",
+            report.session_id,
+            short_sha,
+            report.files_updated,
+            report.conflicts.len(),
+            report.conflicts.join(", ")
+        )
+    }
 }
 
 /// Emits a single streamed [`BusEvent`] line immediately to `stdout` for `ag bus poll --follow`.

@@ -14,7 +14,7 @@ use ag_types::{
     AgError, BusPollRequest, BusPublishRequest, CheckpointCreateRequest, CheckpointRollbackRequest,
     CompileFeatures, Config, DiffRequest, ExitCode, LeaseClaimRequest, MapOptions, MetricRecord,
     OutputBudget, OutputFormat, PhaseTimings, PromoteRequest, ResolvedConfig, SessionStartRequest,
-    TicketOpenRequest, TicketReplyRequest, VerifyRunRequest,
+    TicketOpenRequest, TicketReplyRequest, VerifyRunRequest, WorkspaceSyncRequest,
 };
 use clap::Parser;
 use serde::Serialize;
@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use crate::backend::Backend;
 use crate::cli::{
-    BusCommand, CheckpointCommand, Cli, Commands, DaemonCommand, LeaseCommand, SessionCommand,
-    TicketCommand,
+    BusCommand, CheckpointCommand, Cli, Commands, DaemonCommand, LeaseCommand, McpCommand,
+    SessionCommand, TicketCommand,
 };
 use crate::render::{EmitStats, RenderContext};
 
@@ -156,6 +156,16 @@ fn run(cli: &Cli) -> ExitCode {
             };
             handle_daemon_internal(ctx, resolved.config)
         }
+        Commands::Mcp { action } => handle_mcp_command(
+            action,
+            command_name,
+            &start_dir,
+            repo_ctx,
+            &resolved.config,
+            format,
+            &mut timings,
+            total_start,
+        ),
         _ => {
             let Some(ctx) = repo_ctx else {
                 let err = AgError::NotAGitRepo {
@@ -411,6 +421,87 @@ fn handle_daemon_internal(ctx: RepoContext, config: Config) -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_mcp_command(
+    action: &McpCommand,
+    command_name: &str,
+    start_dir: &Path,
+    repo_ctx: Option<RepoContext>,
+    config: &Config,
+    format: OutputFormat,
+    timings: &mut PhaseTimings,
+    total_start: Instant,
+) -> ExitCode {
+    match action {
+        McpCommand::Serve => {
+            #[cfg(not(feature = "mcp"))]
+            {
+                let _ = (start_dir, repo_ctx);
+                let err = AgError::feature_disabled(
+                    "mcp",
+                    ag_types::DisabledReason::CompileTime,
+                    "Rebuild `ag` with Cargo feature `mcp` enabled.",
+                );
+                timings.record("total", total_start.elapsed());
+                render::emit_error(
+                    command_name,
+                    "direct",
+                    &err,
+                    format,
+                    timings,
+                    config.observability.timing,
+                );
+                err.exit_code()
+            }
+
+            #[cfg(feature = "mcp")]
+            {
+                let Some(ctx) = repo_ctx else {
+                    let err = AgError::NotAGitRepo {
+                        path: start_dir.display().to_string(),
+                    };
+                    timings.record("total", total_start.elapsed());
+                    render::emit_error(
+                        command_name,
+                        "direct",
+                        &err,
+                        format,
+                        timings,
+                        config.observability.timing,
+                    );
+                    return err.exit_code();
+                };
+
+                let db_path = ctx.db_path.clone();
+                let backend = match Backend::select(ctx, config.clone()) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        timings.record("total", total_start.elapsed());
+                        render::emit_error(
+                            command_name,
+                            "direct",
+                            &err,
+                            format,
+                            timings,
+                            config.observability.timing,
+                        );
+                        return err.exit_code();
+                    }
+                };
+
+                let db_opt = db_path.is_file().then_some(db_path.as_path());
+                match ag_mcp::serve_stdio(&backend, config, db_opt) {
+                    Ok(()) => ExitCode::Ok,
+                    Err(err) => {
+                        tracing::error!(error = %err, "MCP stdio server failed");
+                        err.exit_code()
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn dispatch_backend_command(
     command: &Commands,
@@ -485,6 +576,26 @@ fn dispatch_backend_command(
             SessionCommand::Discard { session_id } => finish_result(
                 backend.session_discard(session_id),
                 render::format_session_discard_human,
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+            SessionCommand::Sync {
+                session_id,
+                peer_checkpoint_ref,
+            } => finish_result(
+                backend.workspace_sync(WorkspaceSyncRequest {
+                    session_id: session_id.clone(),
+                    peer_checkpoint_ref: peer_checkpoint_ref.clone(),
+                }),
+                render::format_workspace_sync_human,
                 command_name,
                 backend_name,
                 session_hint,
@@ -1030,7 +1141,8 @@ fn dispatch_backend_command(
         Commands::Init
         | Commands::Doctor { .. }
         | Commands::Daemon { .. }
-        | Commands::DaemonInternal => ExitCode::GeneralError,
+        | Commands::DaemonInternal
+        | Commands::Mcp { .. } => ExitCode::GeneralError,
     }
 }
 
@@ -1419,7 +1531,7 @@ fn handle_doctor(
 fn command_session_id(command: &Commands) -> Option<&str> {
     match command {
         Commands::Session {
-            action: SessionCommand::Discard { session_id },
+            action: SessionCommand::Discard { session_id } | SessionCommand::Sync { session_id, .. },
         }
         | Commands::Checkpoint {
             action:
@@ -1459,6 +1571,7 @@ const fn command_label(command: &Commands) -> &'static str {
             SessionCommand::Start { .. } => "session.start",
             SessionCommand::List { .. } => "session.list",
             SessionCommand::Discard { .. } => "session.discard",
+            SessionCommand::Sync { .. } => "workspace.sync",
         },
         Commands::Checkpoint { action } => match action {
             CheckpointCommand::Create { .. } => "checkpoint.create",
@@ -1494,6 +1607,9 @@ const fn command_label(command: &Commands) -> &'static str {
             DaemonCommand::Status => "daemon.status",
         },
         Commands::DaemonInternal => "daemon.serve",
+        Commands::Mcp { action } => match action {
+            McpCommand::Serve => "mcp.serve",
+        },
     }
 }
 

@@ -14,6 +14,7 @@ use ag_types::{
     TicketOpenRequest, TicketReplyRequest, TicketStatus, VerifyReport, VerifyRunRequest,
     VerifyStatus,
 };
+use ag_types::{WorkspaceSyncReport, WorkspaceSyncRequest};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -170,6 +171,12 @@ pub trait CoordBackend {
     /// # Errors
     /// Returns [`AgError::FeatureDisabled`] (`6`) when `shadow-merge` is disabled, or Git/storage errors.
     fn check_conflicts(&self, session_id: Option<&str>) -> AgResult<ShadowMergeReport>;
+
+    /// Merges a peer checkpoint commit into an active session worktree via in-process 3-way tree merge.
+    ///
+    /// # Errors
+    /// Returns [`AgError`] on missing session, invalid ref, or Git/IO failure.
+    fn workspace_sync(&self, req: WorkspaceSyncRequest) -> AgResult<WorkspaceSyncReport>;
 }
 
 /// Zero-overhead synchronous coordination backend talking directly to `gix` and SQLite WAL.
@@ -638,7 +645,7 @@ impl CoordBackend for DirectBackend {
         );
         let _enter = span.enter();
 
-        let store = self.open_initialized_store()?;
+        let mut store = self.open_initialized_store()?;
         let session = Self::require_active_session(&store, &req.session_id)?;
 
         let verify_status = if !self.config.features.verify_gate || req.skip_verify {
@@ -693,6 +700,7 @@ impl CoordBackend for DirectBackend {
         let (worktree_removed, _ref_deleted, _archived) =
             git::remove_session_worktree(&self.repo_ctx, &req.session_id, &wt_path, false)?;
         store.update_session_status(&req.session_id, SessionStatus::Promoted)?;
+        let _ = store.release_leases(&req.session_id, &[]);
 
         tracing::info!(
             session_id = %req.session_id,
@@ -1030,5 +1038,45 @@ impl CoordBackend for DirectBackend {
                 "Rebuild `ag` with Cargo feature `shadow-merge` enabled.",
             ))
         }
+    }
+
+    fn workspace_sync(&self, req: WorkspaceSyncRequest) -> AgResult<WorkspaceSyncReport> {
+        let span = tracing::info_span!(
+            "workspace_sync",
+            session_id = %req.session_id,
+            backend = "direct",
+            op = "workspace.sync",
+            peer_ref = %req.peer_checkpoint_ref
+        );
+        let _enter = span.enter();
+
+        let store = self.open_initialized_store()?;
+        let session = Self::require_active_session(&store, &req.session_id)?;
+        let wt_path = PathBuf::from(&session.worktree_path);
+
+        let (peer_commit, merged_cleanly, files_updated, conflicts) = git::sync_worktree_with_peer(
+            &self.repo_ctx,
+            &req.session_id,
+            &wt_path,
+            &session.base_commit,
+            &req.peer_checkpoint_ref,
+        )?;
+
+        tracing::info!(
+            session_id = %req.session_id,
+            peer_commit = %peer_commit,
+            merged_cleanly,
+            files_updated,
+            conflicts = conflicts.len(),
+            "synced session worktree with peer checkpoint"
+        );
+
+        Ok(WorkspaceSyncReport {
+            session_id: req.session_id,
+            peer_commit,
+            merged_cleanly,
+            files_updated,
+            conflicts,
+        })
     }
 }

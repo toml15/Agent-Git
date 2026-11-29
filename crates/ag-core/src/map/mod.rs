@@ -205,18 +205,12 @@ pub fn build_map_bundle(
         render_inline_index(&map_files, &ignored_groups, config.repo_map.max_depth)
     };
 
-    let short_head = if head_sha.len() >= 7 {
-        &head_sha[..7]
-    } else {
-        head_sha
-    };
-
     let mut main_md = String::new();
     let _ = writeln!(main_md, "# Repository Structure\n");
     let _ = writeln!(main_md, "<!-- ag:auto:start section=\"header\" -->");
     let _ = writeln!(
         main_md,
-        "Branch: `{branch}` | Commit: `{short_head}` | Tracked files: `{total_tracked_files}`"
+        "Branch: `{branch}` | Tracked files: `{total_tracked_files}`"
     );
     let _ = writeln!(main_md, "<!-- ag:auto:end -->\n");
     let _ = writeln!(main_md, "<!-- ag:auto:start section=\"tree\" -->");

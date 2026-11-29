@@ -10,7 +10,7 @@ use ag_types::{
     OutputSliceReport, PromoteReport, PromoteRequest, RpcNotification, RpcRequest, RpcResponse,
     Session, SessionDiscardReport, SessionStartReport, SessionStartRequest, ShadowMergeReport,
     StatsReport, TicketOpenRequest, TicketReplyRequest, TicketStatus, VerifyReport,
-    VerifyRunRequest,
+    VerifyRunRequest, WorkspaceSyncReport, WorkspaceSyncRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -422,5 +422,9 @@ impl CoordBackend for DaemonBackend {
 
     fn check_conflicts(&self, session_id: Option<&str>) -> AgResult<ShadowMergeReport> {
         self.rpc_call("shadow.check", &json!({ "session_id": session_id }))
+    }
+
+    fn workspace_sync(&self, req: WorkspaceSyncRequest) -> AgResult<WorkspaceSyncReport> {
+        self.rpc_call("workspace.sync", &req)
     }
 }

@@ -608,3 +608,21 @@ pub struct DaemonActionReport {
     pub endpoint: String,
     pub message: String,
 }
+
+/// Request payload for syncing a session worktree with a peer checkpoint (`ag session sync` / MCP `workspace_sync`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSyncRequest {
+    pub session_id: String,
+    pub peer_checkpoint_ref: String,
+}
+
+/// Result returned by `workspace_sync` / `ag session sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSyncReport {
+    pub session_id: String,
+    pub peer_commit: String,
+    pub merged_cleanly: bool,
+    pub files_updated: u32,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+}

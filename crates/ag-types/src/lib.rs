@@ -23,7 +23,7 @@ pub use domain::{
     SessionDiscardReport, SessionStartReport, SessionStartRequest, SessionStatus, ShadowConflict,
     ShadowMergeReport, StatsReport, TicketMessage, TicketOpenRequest, TicketReplyRequest,
     TicketStatus, TokenSavingsStats, VerifyCommandResult, VerifyReport, VerifyRunRequest,
-    VerifyStatus,
+    VerifyStatus, WorkspaceSyncReport, WorkspaceSyncRequest,
 };
 pub use error::{AgError, AgResult, DisabledReason, ExitCode};
 pub use output::{

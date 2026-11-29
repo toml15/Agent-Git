@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure Git identity for integration tests
+        shell: bash
+        run: |
+          git config --global user.name "CI Runner"
+          git config --global user.email "ci@example.com"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check pure-CLI synchronous build (--no-default-features)
+        run: cargo check --no-default-features
+
+      - name: Clippy (--all-features, -D warnings)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Clippy (--no-default-features, -D warnings)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+
+      - name: Run full test suite (--all-targets --all-features)
+        run: cargo test --all-targets --all-features
+
+      - name: Run reproducible Token-Savings Benchmark
+        run: cargo bench --bench token_savings
+
+      - name: Verify zero tokio dependency in ag-core & pure-CLI build
+        shell: bash
+        run: |
+          ! cargo tree -p ag-core | grep -q "tokio"
+          ! cargo tree -p ag-cli --no-default-features | grep -q "tokio"
+
+  deny:
+    name: Dependency Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2

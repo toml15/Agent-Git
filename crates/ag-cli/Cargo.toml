@@ -33,8 +33,26 @@ ag-daemon = { workspace = true, optional = true }
 ag-mcp = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion.workspace = true
 gix.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "ag_benchmarks"
+path = "../../benches/ag_benchmarks.rs"
+harness = false
+required-features = ["repo-map", "shadow-merge", "ast-leases", "comms", "analyze"]
+
+[[bench]]
+name = "token_savings"
+path = "../../benches/token_savings.rs"
+harness = false
+required-features = ["repo-map", "ast-leases", "comms", "mcp", "analyze"]
+
+[[test]]
+name = "multi_agent_e2e"
+path = "../../tests/multi_agent_e2e.rs"
+required-features = ["daemon", "mcp", "comms", "shadow-merge", "repo-map", "ast-leases"]
 
 [lints]
 workspace = true

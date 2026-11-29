@@ -54,8 +54,8 @@ Implement strictly **one phase at a time** as a vertical, fully tested slice. Do
 
 ## Phase 4: MCP Server, Benchmarks & GitHub Portfolio Polish
 **Goal:** Plug-and-play integration with external coding agents + undeniable portfolio evidence.
-- [ ] `ag-mcp`: `ag mcp serve` exposing all 9 token-optimized MCP tools (including `repo_map`) over `stdio`.
-- [ ] `benches/`: Criterion benchmarks for cold-start, checkpoint creation, `ag map`, lease check, and shadow-merge, PLUS a reproducible **Token-Savings Benchmark** comparing Standard Git vs. `ag`.
-- [ ] `tests/multi_agent_e2e.rs`: Automated simulation of 2 parallel agents working on the same repo (map load + handoff + conflict detection + rollback + conflict-free `STRUCTURE.md` update on promote).
-- [ ] `README.md` + `DESIGN.md`: Clear architecture diagram, measured latency/RAM/token benchmark numbers, and reproducible demo script.
+- [x] `ag-mcp`: `ag mcp serve` exposing all 9 token-optimized MCP tools (including `repo_map`) over `stdio`.
+- [x] `benches/`: Criterion benchmarks for cold-start, checkpoint creation, `ag map`, lease check, and shadow-merge, PLUS a reproducible **Token-Savings Benchmark** comparing Standard Git vs. `ag`.
+- [x] `tests/multi_agent_e2e.rs`: Automated simulation of 2 parallel agents working on the same repo (map load + handoff + conflict detection + rollback + conflict-free `STRUCTURE.md` update on promote).
+- [x] `README.md` + `DESIGN.md`: Clear architecture diagram, measured latency/RAM/token benchmark numbers, and reproducible demo script.
 - **DoD:** All CI checks green (`--no-default-features`, `--all-features`, `clippy -D warnings`, `cargo deny check`).

@@ -238,6 +238,19 @@ pub enum Commands {
     /// Hidden internal entrypoint invoked when spawning the background daemon process.
     #[command(name = "__daemon-internal", hide = true)]
     DaemonInternal,
+
+    /// Model Context Protocol server (`ag mcp serve`; `feature = "mcp"`).
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommand,
+    },
+}
+
+/// Subcommands under `ag mcp`.
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    /// Serve the 9 token-optimized MCP tools over stdio (JSON-RPC 2.0).
+    Serve,
 }
 
 /// Subcommands under `ag daemon`.
@@ -455,6 +468,16 @@ pub enum SessionCommand {
     Discard {
         /// Session ID to discard.
         session_id: String,
+    },
+
+    /// Sync an active session worktree with a peer checkpoint via 3-way tree merge.
+    Sync {
+        /// Target active session ID to merge into.
+        session_id: String,
+
+        /// Peer checkpoint ref (e.g. `refs/ag/checkpoints/<peer>/<seq>`) or commit SHA.
+        #[arg(long = "from")]
+        peer_checkpoint_ref: String,
     },
 }
 

@@ -5,6 +5,8 @@
 - `AGENTS.md`
 - `Cargo.lock`
 - `Cargo.toml`
+- `DESIGN.md`
+- `README.md`
 - `STRUCTURE.md`
 - `deny.toml`
 - `rust-toolchain.toml`

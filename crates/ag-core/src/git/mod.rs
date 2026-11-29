@@ -437,6 +437,82 @@ pub fn promote_session_to_branch(
     Ok((promoted_oid.to_string(), map_updated))
 }
 
+/// Performs an in-process 3-way merge of `peer_checkpoint_ref` into an active session's worktree.
+///
+/// Paths modified only by the peer are applied cleanly to the session worktree and index.
+/// Paths modified differently by both the session and peer are left untouched and returned in `conflicts`.
+///
+/// Returns `(peer_commit_sha, merged_cleanly, files_updated, conflicts)`.
+///
+/// # Errors
+/// Returns [`AgError::Git`] or [`AgError::Io`] on ref resolution, ODB read, or filesystem write failure.
+pub fn sync_worktree_with_peer(
+    ctx: &RepoContext,
+    session_id: &str,
+    worktree_path: &Path,
+    base_commit: &str,
+    peer_checkpoint_ref: &str,
+) -> AgResult<(String, bool, u32, Vec<String>)> {
+    let repo = open_repo(&ctx.repo_root)?;
+    let base_oid = parse_oid(base_commit)?;
+    let peer_sha = resolve_ref_to_commit(&ctx.repo_root, peer_checkpoint_ref)?;
+    let peer_oid = parse_oid(&peer_sha)?;
+
+    let base_tree_id = commit_tree_id(&repo, base_oid)?;
+    let peer_tree_id = commit_tree_id(&repo, peer_oid)?;
+    let base_map = flatten_tree(&repo, base_tree_id)?;
+    let peer_map = flatten_tree(&repo, peer_tree_id)?;
+    let session_map = snapshot_worktree_to_map(&repo, worktree_path)?;
+
+    let mut all_paths = BTreeSet::new();
+    all_paths.extend(base_map.keys().cloned());
+    all_paths.extend(session_map.keys().cloned());
+    all_paths.extend(peer_map.keys().cloned());
+
+    let mut merged_map = TreeMap::new();
+    let mut conflicts = Vec::new();
+    let mut files_updated: u32 = 0;
+
+    for path in all_paths {
+        let b = base_map.get(&path);
+        let s = session_map.get(&path);
+        let p = peer_map.get(&path);
+
+        if p == b || p == s {
+            if let Some(val) = s {
+                merged_map.insert(path, *val);
+            }
+        } else if s == b {
+            if let Some(val) = p {
+                merged_map.insert(path, *val);
+            }
+            files_updated = files_updated.saturating_add(1);
+        } else {
+            // Both session and peer modified this path differently — preserve session version and report conflict.
+            if let Some(val) = s {
+                merged_map.insert(path.clone(), *val);
+            }
+            conflicts.push(path);
+        }
+    }
+
+    if files_updated > 0 {
+        apply_tree_delta_to_worktree(&repo, worktree_path, &session_map, &merged_map)?;
+        let merged_tree_id = write_tree_from_map(&repo, &merged_map)?;
+        let admin_index = ctx
+            .common_dir
+            .join("worktrees")
+            .join(session_id)
+            .join("index");
+        if admin_index.parent().is_some_and(Path::is_dir) {
+            write_index_from_tree(&repo, merged_tree_id, &admin_index)?;
+        }
+    }
+
+    let merged_cleanly = conflicts.is_empty();
+    Ok((peer_sha, merged_cleanly, files_updated, conflicts))
+}
+
 /// Reads all blobs from a specific commit's tree into a POSIX-keyed map (pure in-memory `gix` read).
 ///
 /// # Errors

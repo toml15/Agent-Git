@@ -1,7 +1,7 @@
 # Repository Structure
 
 <!-- ag:auto:start section="header" -->
-Branch: `main` | Commit: `4f6159f` | Tracked files: `55`
+Branch: `main` | Tracked files: `71`
 <!-- ag:auto:end -->
 
 <!-- ag:auto:start section="tree" -->
@@ -11,11 +11,19 @@ Branch: `main` | Commit: `4f6159f` | Tracked files: `55`
 ```text
 .ag/
   config.toml
+.github/
+  workflows/
+    ci.yml
 .gitignore
 AGENTS.md
 Cargo.lock
 Cargo.toml
+DESIGN.md
+README.md
 STRUCTURE.md
+benches/
+  ag_benchmarks.rs
+  token_savings.rs
 crates/
   ag-cli/
     Cargo.toml
@@ -29,6 +37,7 @@ crates/
       phase0_cli.rs
       phase1_lifecycle.rs
       phase2_features.rs
+      phase3_daemon.rs
   ag-core/
     Cargo.toml
     src/
@@ -41,16 +50,22 @@ crates/
       map/
       output_budget.rs
       repo.rs
+      shadow/
       store/
       verify/
   ag-daemon/
     Cargo.toml
     src/
+      client.rs
+      ipc.rs
       lib.rs
+      server.rs
   ag-mcp/
     Cargo.toml
     src/
       lib.rs
+      server.rs
+      tools.rs
   ag-types/
     Cargo.toml
     src/
@@ -70,6 +85,8 @@ docs/
   ROADMAP_AND_DOD.md
   structure/
     .ag.md
+    .github.md
+    benches.md
     crates-ag-cli.md
     crates-ag-core.md
     crates-ag-daemon.md
@@ -77,22 +94,28 @@ docs/
     crates-ag-types.md
     docs.md
     root.md
+    tests.md
 rust-toolchain.toml
+tests/
+  multi_agent_e2e.rs
 ```
 
 ### Area Indexes
 - [`docs/structure/.ag.md`](docs/structure/.ag.md) (1 files)
-- [`docs/structure/crates-ag-cli.md`](docs/structure/crates-ag-cli.md) (9 files)
-- [`docs/structure/crates-ag-core.md`](docs/structure/crates-ag-core.md) (13 files)
-- [`docs/structure/crates-ag-daemon.md`](docs/structure/crates-ag-daemon.md) (2 files)
-- [`docs/structure/crates-ag-mcp.md`](docs/structure/crates-ag-mcp.md) (2 files)
+- [`docs/structure/.github.md`](docs/structure/.github.md) (1 files)
+- [`docs/structure/benches.md`](docs/structure/benches.md) (2 files)
+- [`docs/structure/crates-ag-cli.md`](docs/structure/crates-ag-cli.md) (10 files)
+- [`docs/structure/crates-ag-core.md`](docs/structure/crates-ag-core.md) (14 files)
+- [`docs/structure/crates-ag-daemon.md`](docs/structure/crates-ag-daemon.md) (5 files)
+- [`docs/structure/crates-ag-mcp.md`](docs/structure/crates-ag-mcp.md) (4 files)
 - [`docs/structure/crates-ag-types.md`](docs/structure/crates-ag-types.md) (7 files)
-- [`docs/structure/docs.md`](docs/structure/docs.md) (14 files)
-- [`docs/structure/root.md`](docs/structure/root.md) (7 files)
+- [`docs/structure/docs.md`](docs/structure/docs.md) (17 files)
+- [`docs/structure/root.md`](docs/structure/root.md) (9 files)
+- [`docs/structure/tests.md`](docs/structure/tests.md) (1 files)
 
 ### Ignored File Groups
 - `.ag/ (agent-git runtime)`: 1
-- `target/`: 5
+- `target/`: 6
 <!-- ag:auto:end -->
 
 <!-- ag:manual:start section="flows" -->

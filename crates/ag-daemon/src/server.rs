@@ -4,6 +4,7 @@
 use ag_core::repo::RepoContext;
 use ag_core::store::{current_epoch_ms, Store};
 use ag_core::{CoordBackend, DirectBackend};
+use ag_types::WorkspaceSyncRequest;
 use ag_types::{
     AgError, AgResult, BusEvent, BusPollRequest, BusPublishRequest, CheckpointCreateRequest,
     CheckpointRollbackRequest, Config, DaemonStatusReport, DiffRequest, DisabledReason,
@@ -633,6 +634,9 @@ fn dispatch_rpc(req: &RpcRequest, state: &DaemonState) -> RpcResponse {
             let sid = req.params.get("session_id").and_then(Value::as_str);
             state.backend.check_conflicts(sid).and_then(to_val)
         }
+        "workspace.sync" => from_params::<WorkspaceSyncRequest>(&req.params)
+            .and_then(|p| state.backend.workspace_sync(p))
+            .and_then(to_val),
         other => Err(AgError::Usage {
             message: format!("unknown JSON-RPC method `{other}`"),
         }),

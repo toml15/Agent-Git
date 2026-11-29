@@ -12,7 +12,8 @@ use ag_types::{
     LeaseClaimReport, LeaseClaimRequest, LeaseReleaseReport, MapOptions, MapReport,
     OutputSliceReport, PromoteReport, PromoteRequest, Session, SessionDiscardReport,
     SessionStartReport, SessionStartRequest, ShadowMergeReport, StatsReport, TicketOpenRequest,
-    TicketReplyRequest, TicketStatus, VerifyReport, VerifyRunRequest,
+    TicketReplyRequest, TicketStatus, VerifyReport, VerifyRunRequest, WorkspaceSyncReport,
+    WorkspaceSyncRequest,
 };
 #[cfg(feature = "daemon")]
 use std::path::Path;
@@ -276,5 +277,9 @@ impl CoordBackend for Backend {
 
     fn check_conflicts(&self, session_id: Option<&str>) -> AgResult<ShadowMergeReport> {
         dispatch_backend!(self, check_conflicts(session_id))
+    }
+
+    fn workspace_sync(&self, req: WorkspaceSyncRequest) -> AgResult<WorkspaceSyncReport> {
+        dispatch_backend!(self, workspace_sync(req))
     }
 }
