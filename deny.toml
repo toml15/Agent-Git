@@ -1,7 +1,13 @@
 # cargo-deny configuration — enforces docs/EFFICIENCY.md dependency hygiene
 
 [advisories]
-ignore = []
+ignore = [
+    # gix 0.68 local-only trusted repo operations (no remote cloning / untrusted pack ingestion)
+    { id = "RUSTSEC-2025-0021", reason = "agent-git operates strictly on local trusted repositories with zero network transport." },
+    { id = "RUSTSEC-2025-0140", reason = "Transitive gix-date 0.9.4 in gix 0.68; TimeBuf::as_str is never called on untrusted input." },
+    # rusqlite 0.32 bundled SQLite used exclusively for local single-host .ag/state.db
+    { id = "RUSTSEC-2026-0459", reason = "Bundled SQLite in rusqlite 0.32 is local-only (.ag/state.db) with parameterized queries only." },
+]
 
 [licenses]
 allow = [
@@ -10,7 +16,6 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "ISC",
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
@@ -22,6 +27,7 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 # Explicitly forbid heavy / unnecessary crates (see docs/EFFICIENCY.md)
