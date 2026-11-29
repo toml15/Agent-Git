@@ -4,9 +4,13 @@
 use ag_core::repo::RepoContext;
 use ag_core::{CoordBackend, DirectBackend};
 use ag_types::{
-    AgError, AgResult, BackendMode, Checkpoint, CheckpointCreateRequest, CheckpointRollbackReport,
-    CheckpointRollbackRequest, Config, OutputSliceReport, PromoteReport, PromoteRequest, Session,
-    SessionDiscardReport, SessionStartReport, SessionStartRequest, VerifyReport, VerifyRunRequest,
+    AgError, AgResult, AnalyzeReport, BackendMode, BusEvent, BusPollReport, BusPollRequest,
+    BusPublishRequest, Checkpoint, CheckpointCreateRequest, CheckpointRollbackReport,
+    CheckpointRollbackRequest, Config, ConflictTicket, DiffReport, DiffRequest, Lease,
+    LeaseClaimReport, LeaseClaimRequest, LeaseReleaseReport, MapOptions, MapReport,
+    OutputSliceReport, PromoteReport, PromoteRequest, Session, SessionDiscardReport,
+    SessionStartReport, SessionStartRequest, StatsReport, TicketOpenRequest, TicketReplyRequest,
+    TicketStatus, VerifyReport, VerifyRunRequest,
 };
 
 /// Static-dispatch coordination backend selected at CLI startup.
@@ -100,6 +104,84 @@ impl CoordBackend for Backend {
     ) -> AgResult<OutputSliceReport> {
         match self {
             Self::Direct(b) => b.output_read(ref_id, offset, limit),
+        }
+    }
+
+    fn repo_map(&self, opts: MapOptions) -> AgResult<MapReport> {
+        match self {
+            Self::Direct(b) => b.repo_map(opts),
+        }
+    }
+
+    fn diff_session(&self, req: DiffRequest) -> AgResult<DiffReport> {
+        match self {
+            Self::Direct(b) => b.diff_session(req),
+        }
+    }
+
+    fn lease_claim(&self, req: LeaseClaimRequest) -> AgResult<LeaseClaimReport> {
+        match self {
+            Self::Direct(b) => b.lease_claim(req),
+        }
+    }
+
+    fn lease_release(&self, session_id: &str, files: &[String]) -> AgResult<LeaseReleaseReport> {
+        match self {
+            Self::Direct(b) => b.lease_release(session_id, files),
+        }
+    }
+
+    fn lease_list(&self, file_filter: Option<&str>) -> AgResult<Vec<Lease>> {
+        match self {
+            Self::Direct(b) => b.lease_list(file_filter),
+        }
+    }
+
+    fn bus_publish(&self, req: BusPublishRequest) -> AgResult<BusEvent> {
+        match self {
+            Self::Direct(b) => b.bus_publish(req),
+        }
+    }
+
+    fn bus_poll(&self, req: BusPollRequest) -> AgResult<BusPollReport> {
+        match self {
+            Self::Direct(b) => b.bus_poll(req),
+        }
+    }
+
+    fn ticket_open(&self, req: TicketOpenRequest) -> AgResult<ConflictTicket> {
+        match self {
+            Self::Direct(b) => b.ticket_open(req),
+        }
+    }
+
+    fn ticket_reply(&self, req: TicketReplyRequest) -> AgResult<ConflictTicket> {
+        match self {
+            Self::Direct(b) => b.ticket_reply(req),
+        }
+    }
+
+    fn ticket_resolve(&self, ticket_id: &str, note: Option<&str>) -> AgResult<ConflictTicket> {
+        match self {
+            Self::Direct(b) => b.ticket_resolve(ticket_id, note),
+        }
+    }
+
+    fn ticket_list(&self, status: Option<TicketStatus>) -> AgResult<Vec<ConflictTicket>> {
+        match self {
+            Self::Direct(b) => b.ticket_list(status),
+        }
+    }
+
+    fn stats(&self, since_s: u64) -> AgResult<StatsReport> {
+        match self {
+            Self::Direct(b) => b.stats(since_s),
+        }
+    }
+
+    fn analyze(&self, session_id: Option<&str>) -> AgResult<AnalyzeReport> {
+        match self {
+            Self::Direct(b) => b.analyze(session_id),
         }
     }
 }

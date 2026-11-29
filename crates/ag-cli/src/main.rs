@@ -1,4 +1,4 @@
-//! @ag:role Entry point for the single all-in-one `ag` binary with pure sync fast-path and exit codes.
+//! @ag:role Entry point for the single all-in-one `ag` binary with pure sync fast-path, telemetry, and trace export.
 //! @ag:gotcha Never spin up a tokio runtime in the CLI fast-path and never print diagnostics to stdout.
 
 mod backend;
@@ -11,9 +11,10 @@ use ag_core::repo::{discover_repo, init_repo, RepoContext};
 use ag_core::store::Store;
 use ag_core::CoordBackend;
 use ag_types::{
-    AgError, CheckpointCreateRequest, CheckpointRollbackRequest, CompileFeatures, Config, ExitCode,
+    AgError, BusPollRequest, BusPublishRequest, CheckpointCreateRequest, CheckpointRollbackRequest,
+    CompileFeatures, Config, DiffRequest, ExitCode, LeaseClaimRequest, MapOptions, MetricRecord,
     OutputBudget, OutputFormat, PhaseTimings, PromoteRequest, ResolvedConfig, SessionStartRequest,
-    VerifyRunRequest,
+    TicketOpenRequest, TicketReplyRequest, VerifyRunRequest,
 };
 use clap::Parser;
 use serde::Serialize;
@@ -21,14 +22,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::backend::Backend;
-use crate::cli::{CheckpointCommand, Cli, Commands, SessionCommand};
-use crate::render::RenderContext;
+use crate::cli::{
+    BusCommand, CheckpointCommand, Cli, Commands, LeaseCommand, SessionCommand, TicketCommand,
+};
+use crate::render::{EmitStats, RenderContext};
 
 fn main() -> std::process::ExitCode {
     let cli = match Cli::try_parse() {
         Ok(parsed) => parsed,
         Err(err) => {
-            // `--help` and `--version` exit 0 cleanly; argument errors exit 2 (USAGE_ERROR).
             let kind = err.kind();
             let _ = err.print();
             return if matches!(
@@ -77,7 +79,11 @@ fn run(cli: &Cli) -> ExitCode {
     };
     timings.record("config_load", cfg_start.elapsed());
 
-    logging::init_logging(resolved.config.observability.verbosity);
+    let trace_guard = logging::init_logging(
+        resolved.config.observability.verbosity,
+        cli.trace_out.as_deref(),
+        resolved.config.observability.trace_export,
+    );
     trace_compiled_optional_crates();
 
     tracing::debug!(
@@ -90,7 +96,7 @@ fn run(cli: &Cli) -> ExitCode {
     let format = resolved.config.observability.format;
     let budget = cli.effective_budget(&resolved.config);
 
-    match &cli.command {
+    let exit_code = match &cli.command {
         Commands::Init => handle_init(
             &start_dir,
             command_name,
@@ -128,6 +134,7 @@ fn run(cli: &Cli) -> ExitCode {
                     &timings,
                     resolved.config.observability.timing,
                 );
+                trace_guard.flush();
                 return err.exit_code();
             };
             dispatch_backend_command(
@@ -141,7 +148,10 @@ fn run(cli: &Cli) -> ExitCode {
                 total_start,
             )
         }
-    }
+    };
+
+    trace_guard.flush();
+    exit_code
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -172,6 +182,7 @@ fn dispatch_backend_command(
         }
     };
     let backend_name = backend.name();
+    let session_hint = command_session_id(command);
     let cmd_start = Instant::now();
 
     match command {
@@ -191,6 +202,7 @@ fn dispatch_backend_command(
                 render::format_session_start_human,
                 command_name,
                 backend_name,
+                session_hint,
                 config,
                 &db_path,
                 format,
@@ -204,6 +216,7 @@ fn dispatch_backend_command(
                 |sessions| render::format_session_list_human(sessions),
                 command_name,
                 backend_name,
+                session_hint,
                 config,
                 &db_path,
                 format,
@@ -217,6 +230,7 @@ fn dispatch_backend_command(
                 render::format_session_discard_human,
                 command_name,
                 backend_name,
+                session_hint,
                 config,
                 &db_path,
                 format,
@@ -235,6 +249,7 @@ fn dispatch_backend_command(
                 render::format_checkpoint_human,
                 command_name,
                 backend_name,
+                session_hint,
                 config,
                 &db_path,
                 format,
@@ -248,6 +263,7 @@ fn dispatch_backend_command(
                 |ckpts| render::format_checkpoint_list_human(ckpts),
                 command_name,
                 backend_name,
+                session_hint,
                 config,
                 &db_path,
                 format,
@@ -271,6 +287,7 @@ fn dispatch_backend_command(
                 render::format_rollback_human,
                 command_name,
                 backend_name,
+                session_hint,
                 config,
                 &db_path,
                 format,
@@ -305,21 +322,36 @@ fn dispatch_backend_command(
                     pre_truncated: report.truncated,
                     pre_full_ref: report.full_ref.as_deref(),
                 };
-                if let Err(err) = render::emit_success(&render_ctx, &report, &human) {
-                    render::emit_error(
-                        command_name,
-                        backend_name,
-                        &err,
-                        format,
-                        timings,
-                        config.observability.timing,
-                    );
-                    return err.exit_code();
-                }
-                if report.passed {
-                    ExitCode::Ok
-                } else {
-                    ExitCode::VerifyFailed
+                match render::emit_success(&render_ctx, &report, &human) {
+                    Ok(stats) => {
+                        let exit = if report.passed {
+                            ExitCode::Ok
+                        } else {
+                            ExitCode::VerifyFailed
+                        };
+                        maybe_record_metric(
+                            store.as_ref(),
+                            config,
+                            command_name,
+                            backend_name,
+                            session_hint,
+                            total_start.elapsed(),
+                            exit,
+                            stats,
+                        );
+                        exit
+                    }
+                    Err(err) => {
+                        render::emit_error(
+                            command_name,
+                            backend_name,
+                            &err,
+                            format,
+                            timings,
+                            config.observability.timing,
+                        );
+                        err.exit_code()
+                    }
                 }
             }
             Err(err) => {
@@ -351,6 +383,7 @@ fn dispatch_backend_command(
             render::format_promote_human,
             command_name,
             backend_name,
+            session_hint,
             config,
             &db_path,
             format,
@@ -368,6 +401,338 @@ fn dispatch_backend_command(
             render::format_output_slice_human,
             command_name,
             backend_name,
+            session_hint,
+            config,
+            &db_path,
+            format,
+            budget,
+            timings,
+            cmd_start,
+            total_start,
+        ),
+        Commands::Map {
+            write,
+            check,
+            no_leases,
+        } => match backend.repo_map(MapOptions {
+            write: *write,
+            check: *check,
+            include_leases: !*no_leases,
+        }) {
+            Ok(report) => {
+                timings.record("repo_map", cmd_start.elapsed());
+                timings.record("total", total_start.elapsed());
+                let store = open_optional_store(&db_path, config);
+                let human = render::format_map_human(&report);
+                let render_ctx = RenderContext {
+                    command: command_name,
+                    backend: backend_name,
+                    format,
+                    budget,
+                    config,
+                    store: store.as_ref(),
+                    timings,
+                    pre_truncated: false,
+                    pre_full_ref: None,
+                };
+                match render::emit_success(&render_ctx, &report, &human) {
+                    Ok(stats) => {
+                        let check_failed = *check
+                            && (report.drift_detected
+                                || (config.repo_map.require_annotations
+                                    && !report.missing_annotations.is_empty()));
+                        let exit = if check_failed {
+                            ExitCode::VerifyFailed
+                        } else {
+                            ExitCode::Ok
+                        };
+                        maybe_record_metric(
+                            store.as_ref(),
+                            config,
+                            command_name,
+                            backend_name,
+                            None,
+                            total_start.elapsed(),
+                            exit,
+                            stats,
+                        );
+                        exit
+                    }
+                    Err(err) => {
+                        render::emit_error(
+                            command_name,
+                            backend_name,
+                            &err,
+                            format,
+                            timings,
+                            config.observability.timing,
+                        );
+                        err.exit_code()
+                    }
+                }
+            }
+            Err(err) => {
+                timings.record("repo_map", cmd_start.elapsed());
+                timings.record("total", total_start.elapsed());
+                render::emit_error(
+                    command_name,
+                    backend_name,
+                    &err,
+                    format,
+                    timings,
+                    config.observability.timing,
+                );
+                err.exit_code()
+            }
+        },
+        Commands::Diff {
+            session_id,
+            summary,
+        } => finish_result(
+            backend.diff_session(DiffRequest {
+                session_id: session_id.clone(),
+                summary_only: *summary,
+            }),
+            render::format_diff_human,
+            command_name,
+            backend_name,
+            session_hint,
+            config,
+            &db_path,
+            format,
+            budget,
+            timings,
+            cmd_start,
+            total_start,
+        ),
+        Commands::Lease { action } => match action {
+            LeaseCommand::Claim {
+                session,
+                files,
+                symbols,
+                intent,
+                ttl,
+                strict,
+            } => finish_result(
+                backend.lease_claim(LeaseClaimRequest {
+                    session_id: session.clone(),
+                    files: files.clone(),
+                    symbols: symbols.clone(),
+                    intent: intent.clone(),
+                    ttl_s: *ttl,
+                    strict: *strict,
+                }),
+                render::format_lease_claim_human,
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+            LeaseCommand::Release { session, files } => finish_result(
+                backend.lease_release(session, files),
+                render::format_lease_release_human,
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+            LeaseCommand::List { file } => finish_result(
+                backend.lease_list(file.as_deref()),
+                |leases| render::format_lease_list_human(leases),
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+        },
+        Commands::Bus { action } => match action {
+            BusCommand::Publish {
+                session,
+                topic,
+                payload,
+                checkpoint_ref,
+            } => finish_result(
+                backend.bus_publish(BusPublishRequest {
+                    session_id: session.clone(),
+                    topic: topic.clone(),
+                    payload_json: payload.clone(),
+                    checkpoint_ref: checkpoint_ref.clone(),
+                }),
+                render::format_bus_publish_human,
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+            BusCommand::Poll {
+                since,
+                topics,
+                limit,
+            } => finish_result(
+                backend.bus_poll(BusPollRequest {
+                    since_seq: *since,
+                    topics: topics.clone(),
+                    limit: *limit,
+                }),
+                render::format_bus_poll_human,
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+        },
+        Commands::Ticket { action } => match action {
+            TicketCommand::Open {
+                file,
+                session_a,
+                session_b,
+                message,
+                max_rounds,
+            } => finish_result(
+                backend.ticket_open(TicketOpenRequest {
+                    file_path: file.clone(),
+                    session_a: session_a.clone(),
+                    session_b: session_b.clone(),
+                    message: message.clone(),
+                    max_rounds: *max_rounds,
+                }),
+                render::format_ticket_human,
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+            TicketCommand::Reply {
+                ticket_id,
+                session,
+                message,
+            } => finish_result(
+                backend.ticket_reply(TicketReplyRequest {
+                    ticket_id: ticket_id.clone(),
+                    sender_session: session.clone(),
+                    message: message.clone(),
+                }),
+                render::format_ticket_human,
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+            TicketCommand::Resolve { ticket_id, note } => finish_result(
+                backend.ticket_resolve(ticket_id, note.as_deref()),
+                render::format_ticket_human,
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+            TicketCommand::List { status } => finish_result(
+                backend.ticket_list(status.map(Into::into)),
+                |tickets| render::format_ticket_list_human(tickets),
+                command_name,
+                backend_name,
+                session_hint,
+                config,
+                &db_path,
+                format,
+                budget,
+                timings,
+                cmd_start,
+                total_start,
+            ),
+        },
+        Commands::Stats { since } => {
+            #[cfg(feature = "analyze")]
+            let since_res = ag_core::analytics::parse_duration_secs(since);
+            #[cfg(not(feature = "analyze"))]
+            let since_res: ag_types::AgResult<u64> = {
+                let _ = since;
+                Ok(7 * 86_400)
+            };
+
+            match since_res {
+                Ok(since_s) => finish_result(
+                    backend.stats(since_s),
+                    render::format_stats_human,
+                    command_name,
+                    backend_name,
+                    None,
+                    config,
+                    &db_path,
+                    format,
+                    budget,
+                    timings,
+                    cmd_start,
+                    total_start,
+                ),
+                Err(err) => {
+                    timings.record("total", total_start.elapsed());
+                    render::emit_error(
+                        command_name,
+                        backend_name,
+                        &err,
+                        format,
+                        timings,
+                        config.observability.timing,
+                    );
+                    err.exit_code()
+                }
+            }
+        }
+        Commands::Analyze { session_id } => finish_result(
+            backend.analyze(session_id.as_deref()),
+            render::format_analyze_human,
+            command_name,
+            backend_name,
+            session_id.as_deref(),
             config,
             &db_path,
             format,
@@ -386,6 +751,7 @@ fn finish_result<T, F>(
     to_human: F,
     command_name: &str,
     backend_name: &str,
+    session_id: Option<&str>,
     config: &Config,
     db_path: &Path,
     format: OutputFormat,
@@ -415,20 +781,45 @@ where
                 pre_truncated: false,
                 pre_full_ref: None,
             };
-            if let Err(err) = render::emit_success(&render_ctx, &data, &human) {
-                render::emit_error(
-                    command_name,
-                    backend_name,
-                    &err,
-                    format,
-                    timings,
-                    config.observability.timing,
-                );
-                return err.exit_code();
+            match render::emit_success(&render_ctx, &data, &human) {
+                Ok(stats) => {
+                    maybe_record_metric(
+                        store.as_ref(),
+                        config,
+                        command_name,
+                        backend_name,
+                        session_id,
+                        total_start.elapsed(),
+                        ExitCode::Ok,
+                        stats,
+                    );
+                    ExitCode::Ok
+                }
+                Err(err) => {
+                    render::emit_error(
+                        command_name,
+                        backend_name,
+                        &err,
+                        format,
+                        timings,
+                        config.observability.timing,
+                    );
+                    err.exit_code()
+                }
             }
-            ExitCode::Ok
         }
         Err(err) => {
+            let store = open_optional_store(db_path, config);
+            maybe_record_metric(
+                store.as_ref(),
+                config,
+                command_name,
+                backend_name,
+                session_id,
+                total_start.elapsed(),
+                err.exit_code(),
+                EmitStats::default(),
+            );
             render::emit_error(
                 command_name,
                 backend_name,
@@ -440,6 +831,42 @@ where
             err.exit_code()
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_record_metric(
+    store: Option<&Store>,
+    config: &Config,
+    command: &str,
+    backend: &str,
+    session_id: Option<&str>,
+    elapsed: std::time::Duration,
+    exit_code: ExitCode,
+    stats: EmitStats,
+) {
+    if !config.features.metrics_collection {
+        tracing::trace!(
+            feature = "metrics_collection",
+            "skipped disabled metric insert"
+        );
+        return;
+    }
+    let Some(db) = store else {
+        return;
+    };
+    let duration_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    let extra_json = stats.truncated.then(|| "{\"truncated\":true}".to_string());
+    let rec = MetricRecord {
+        command: command.to_string(),
+        backend: backend.to_string(),
+        session_id: session_id.map(ToOwned::to_owned),
+        duration_us,
+        exit_code: i32::from(exit_code.code()),
+        output_bytes: stats.output_bytes,
+        raw_est_bytes: stats.raw_est_bytes,
+        extra_json,
+    };
+    let _ = db.record_metric(&rec);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -472,18 +899,32 @@ fn handle_init(
                 pre_full_ref: None,
             };
 
-            if let Err(err) = render::emit_success(&render_ctx, &report, &human) {
-                render::emit_error(
-                    command_name,
-                    "direct",
-                    &err,
-                    format,
-                    timings,
-                    config.observability.timing,
-                );
-                return err.exit_code();
+            match render::emit_success(&render_ctx, &report, &human) {
+                Ok(stats) => {
+                    maybe_record_metric(
+                        store.as_ref(),
+                        config,
+                        command_name,
+                        "direct",
+                        None,
+                        total_start.elapsed(),
+                        ExitCode::Ok,
+                        stats,
+                    );
+                    ExitCode::Ok
+                }
+                Err(err) => {
+                    render::emit_error(
+                        command_name,
+                        "direct",
+                        &err,
+                        format,
+                        timings,
+                        config.observability.timing,
+                    );
+                    err.exit_code()
+                }
             }
-            ExitCode::Ok
         }
         Err(err) => {
             timings.record("init", cmd_start.elapsed());
@@ -535,18 +976,32 @@ fn handle_doctor(
                 pre_full_ref: None,
             };
 
-            if let Err(err) = render::emit_success(&render_ctx, &report, &human) {
-                render::emit_error(
-                    command_name,
-                    "direct",
-                    &err,
-                    format,
-                    timings,
-                    resolved.config.observability.timing,
-                );
-                return err.exit_code();
+            match render::emit_success(&render_ctx, &report, &human) {
+                Ok(stats) => {
+                    maybe_record_metric(
+                        store.as_ref(),
+                        &resolved.config,
+                        command_name,
+                        "direct",
+                        None,
+                        total_start.elapsed(),
+                        ExitCode::Ok,
+                        stats,
+                    );
+                    ExitCode::Ok
+                }
+                Err(err) => {
+                    render::emit_error(
+                        command_name,
+                        "direct",
+                        &err,
+                        format,
+                        timings,
+                        resolved.config.observability.timing,
+                    );
+                    err.exit_code()
+                }
             }
-            ExitCode::Ok
         }
         Err(err) => {
             timings.record("doctor", cmd_start.elapsed());
@@ -561,6 +1016,37 @@ fn handle_doctor(
             );
             err.exit_code()
         }
+    }
+}
+
+fn command_session_id(command: &Commands) -> Option<&str> {
+    match command {
+        Commands::Session {
+            action: SessionCommand::Discard { session_id },
+        }
+        | Commands::Checkpoint {
+            action:
+                CheckpointCommand::Create { session_id, .. }
+                | CheckpointCommand::List { session_id }
+                | CheckpointCommand::Rollback { session_id, .. },
+        }
+        | Commands::Verify { session_id, .. }
+        | Commands::Promote { session_id, .. }
+        | Commands::Diff { session_id, .. } => Some(session_id.as_str()),
+        Commands::Lease {
+            action: LeaseCommand::Claim { session, .. } | LeaseCommand::Release { session, .. },
+        }
+        | Commands::Bus {
+            action: BusCommand::Publish { session, .. },
+        }
+        | Commands::Ticket {
+            action: TicketCommand::Reply { session, .. },
+        } => Some(session.as_str()),
+        Commands::Ticket {
+            action: TicketCommand::Open { session_a, .. },
+        } => Some(session_a.as_str()),
+        Commands::Analyze { session_id } => session_id.as_deref(),
+        _ => None,
     }
 }
 
@@ -582,6 +1068,25 @@ const fn command_label(command: &Commands) -> &'static str {
         Commands::Verify { .. } => "verify.run",
         Commands::Promote { .. } => "session.promote",
         Commands::Output { .. } => "output.read",
+        Commands::Map { .. } => "repo.map",
+        Commands::Diff { .. } => "diff.summary",
+        Commands::Lease { action } => match action {
+            LeaseCommand::Claim { .. } => "lease.claim",
+            LeaseCommand::Release { .. } => "lease.release",
+            LeaseCommand::List { .. } => "lease.list",
+        },
+        Commands::Bus { action } => match action {
+            BusCommand::Publish { .. } => "bus.publish",
+            BusCommand::Poll { .. } => "bus.poll",
+        },
+        Commands::Ticket { action } => match action {
+            TicketCommand::Open { .. } => "ticket.open",
+            TicketCommand::Reply { .. } => "ticket.reply",
+            TicketCommand::Resolve { .. } => "ticket.resolve",
+            TicketCommand::List { .. } => "ticket.list",
+        },
+        Commands::Stats { .. } => "stats",
+        Commands::Analyze { .. } => "analyze",
     }
 }
 

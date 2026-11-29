@@ -1,7 +1,7 @@
 //! @ag:role Pure-Rust gix engine for linked worktrees, checkpoint snapshots, rollbacks, diffs, and branch promotion.
 //! @ag:gotcha Zero `git` shell-outs; all ODB, tree, commit, index, and ref mutations run in-process via gix.
 
-use ag_types::{AgError, AgResult};
+use ag_types::{AgError, AgResult, Config, DiffFileSummary, DiffReport};
 use gix::bstr::BString;
 use gix::objs::tree::{Entry, EntryKind, EntryMode};
 use gix::objs::{Commit, Tree};
@@ -10,10 +10,18 @@ use gix::ObjectId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::ast;
 use crate::repo::RepoContext;
 
 /// Flattened map of repo-relative POSIX paths to Git tree entry mode + object ID.
 type TreeMap = BTreeMap<String, (EntryMode, ObjectId)>;
+
+/// Tracked file snapshot (POSIX repo-relative path + raw UTF-8/binary bytes) read via `gix`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileBlobSnapshot {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
 
 /// Result of creating a checkpoint snapshot commit in-process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +37,7 @@ pub struct SnapshotResult {
 /// # Errors
 /// Returns [`AgError::Git`] if `HEAD` cannot be resolved (e.g. unborn repository with no commits).
 pub fn head_commit_and_branch(repo_root: &Path) -> AgResult<(String, Option<String>)> {
-    let repo = open_repo(repo_root)?;
+    let repo = open_repo_fast(repo_root)?;
     let head = repo.head().map_err(map_gix_err)?;
     let branch = head.referent_name().and_then(|name| {
         name.as_bstr()
@@ -46,7 +54,7 @@ pub fn head_commit_and_branch(repo_root: &Path) -> AgResult<(String, Option<Stri
 /// # Errors
 /// Returns [`AgError::Git`] if the revision cannot be resolved to a commit.
 pub fn resolve_ref_to_commit(repo_root: &Path, rev: &str) -> AgResult<String> {
-    let repo = open_repo(repo_root)?;
+    let repo = open_repo_fast(repo_root)?;
     let spec = repo.rev_parse_single(rev).map_err(map_gix_err)?;
     let commit = spec
         .object()
@@ -293,18 +301,23 @@ pub fn rollback_worktree_to_commit(
 
 /// Squashes and applies the verified session worktree onto `target_branch` as a clean regular Git commit.
 ///
-/// Performs an in-process 3-way tree check when `target_branch` has advanced since `base_commit`, returning
-/// [`AgError::ConflictDetected`] (exit code `4`) if the same file was modified differently on both sides.
+/// When `auto_map_config` is `Some(cfg)` and `repo-map` is compiled + enabled (`auto_update_on_promote`),
+/// deterministically regenerates `STRUCTURE.md` (and any split sub-files) into the promoted commit tree itself,
+/// eliminating parallel-worktree merge conflicts on structure documentation.
+///
+/// Returns `(promoted_commit_sha, map_updated)`.
 ///
 /// # Errors
 /// Returns [`AgError::ConflictDetected`], [`AgError::Git`], or [`AgError::Io`].
+#[allow(clippy::too_many_lines)]
 pub fn promote_session_to_branch(
     ctx: &RepoContext,
     worktree_path: &Path,
     base_commit: &str,
     target_branch: &str,
     commit_message: &str,
-) -> AgResult<String> {
+    auto_map_config: Option<&Config>,
+) -> AgResult<(String, bool)> {
     let repo = open_repo(&ctx.repo_root)?;
     let base_oid = parse_oid(base_commit)?;
     let target_ref_name = format!("refs/heads/{target_branch}");
@@ -324,13 +337,65 @@ pub fn promote_session_to_branch(
     let target_tree_id = commit_tree_id(&repo, target_tip_oid)?;
     let target_map = flatten_tree(&repo, target_tree_id)?;
 
-    let final_map = if target_tip_oid == base_oid {
+    #[cfg_attr(not(feature = "repo-map"), allow(unused_mut))]
+    let mut final_map = if target_tip_oid == base_oid {
         session_map
     } else {
         let base_tree_id = commit_tree_id(&repo, base_oid)?;
         let base_map = flatten_tree(&repo, base_tree_id)?;
         merge_tree_maps(&base_map, &target_map, &session_map)?
     };
+
+    #[cfg_attr(not(feature = "repo-map"), allow(unused_mut))]
+    let mut map_updated = false;
+    #[cfg(feature = "repo-map")]
+    if let Some(cfg) = auto_map_config {
+        if cfg.features.repo_map && cfg.repo_map.auto_update_on_promote {
+            let mut blobs = Vec::with_capacity(final_map.len());
+            let map_path = cfg.repo_map.output_path.replace('\\', "/");
+            let mut existing_doc = None;
+
+            for (path, (_, oid)) in &final_map {
+                let blob = repo.find_blob(*oid).map_err(map_gix_err)?;
+                if path == &map_path {
+                    existing_doc = std::str::from_utf8(&blob.data).ok().map(ToOwned::to_owned);
+                }
+                blobs.push(FileBlobSnapshot {
+                    path: path.clone(),
+                    bytes: blob.data.clone(),
+                });
+            }
+
+            let ignored_groups = scan_ignored_groups(&ctx.repo_root);
+            let bundle = crate::map::build_map_bundle(
+                target_branch,
+                &target_tip_oid.to_string(),
+                &blobs,
+                ignored_groups,
+                Vec::new(),
+                existing_doc.as_deref(),
+                cfg,
+            );
+
+            for (rel_path, content) in bundle.files {
+                let blob_oid = repo
+                    .write_blob(content.as_bytes())
+                    .map_err(map_gix_err)?
+                    .detach();
+                let changed = final_map
+                    .get(&rel_path)
+                    .is_none_or(|(_, prev_oid)| *prev_oid != blob_oid);
+                if changed {
+                    map_updated = true;
+                }
+                final_map.insert(rel_path, (EntryKind::Blob.into(), blob_oid));
+            }
+        } else {
+            tracing::trace!(feature = "repo_map", "skipped disabled hook");
+        }
+    }
+    #[cfg(not(feature = "repo-map"))]
+    let _ = auto_map_config;
 
     let final_tree_id = write_tree_from_map(&repo, &final_map)?;
 
@@ -369,11 +434,258 @@ pub fn promote_session_to_branch(
         write_index_from_tree(&repo, final_tree_id, &ctx.git_dir.join("index"))?;
     }
 
-    Ok(promoted_oid.to_string())
+    Ok((promoted_oid.to_string(), map_updated))
+}
+
+/// Reads all tracked files from `HEAD^{tree}` in-process via `gix` (falls back to worktree scan if unborn).
+///
+/// # Errors
+/// Returns [`AgError::Git`] or [`AgError::Io`] on repository read failure.
+pub fn read_head_or_worktree_blobs(repo_root: &Path) -> AgResult<Vec<FileBlobSnapshot>> {
+    let repo = open_repo_fast(repo_root)?;
+    if let Ok(head) = repo.head() {
+        if let Ok(head_id) = head.into_peeled_id() {
+            let tree_id = commit_tree_id(&repo, head_id.detach())?;
+            let map = flatten_tree(&repo, tree_id)?;
+            let mut out = Vec::with_capacity(map.len());
+            for (path, (_, oid)) in map {
+                let blob = repo.find_blob(oid).map_err(map_gix_err)?;
+                out.push(FileBlobSnapshot {
+                    path,
+                    bytes: blob.data.clone(),
+                });
+            }
+            return Ok(out);
+        }
+    }
+    read_worktree_blobs(repo_root)
+}
+
+/// Reads all non-ignored files currently present in a working tree directory (POSIX `/` paths).
+///
+/// # Errors
+/// Returns [`AgError::Io`] on filesystem failure.
+pub fn read_worktree_blobs(worktree_root: &Path) -> AgResult<Vec<FileBlobSnapshot>> {
+    let ignore_rules = load_ignore_rules(worktree_root);
+    let mut out = Vec::new();
+    collect_worktree_blobs_recursive(worktree_root, worktree_root, &ignore_rules, &mut out)?;
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+fn collect_worktree_blobs_recursive(
+    root: &Path,
+    dir: &Path,
+    ignore_rules: &[IgnoreRule],
+    out: &mut Vec<FileBlobSnapshot>,
+) -> AgResult<()> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|err| AgError::io(format!("reading directory {}", dir.display()), err))?;
+
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|err| AgError::io(format!("iterating directory {}", dir.display()), err))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".git" || name_str == ".ag" {
+            continue;
+        }
+        let path = entry.path();
+        let rel = relative_posix_path(root, &path)?;
+        let ft = entry
+            .file_type()
+            .map_err(|err| AgError::io(format!("stat {}", path.display()), err))?;
+        let is_dir = ft.is_dir();
+        if is_ignored(&rel, is_dir, ignore_rules) {
+            continue;
+        }
+        if is_dir {
+            collect_worktree_blobs_recursive(root, &path, ignore_rules, out)?;
+        } else if ft.is_file() {
+            let bytes = std::fs::read(&path)
+                .map_err(|err| AgError::io(format!("reading {}", path.display()), err))?;
+            out.push(FileBlobSnapshot { path: rel, bytes });
+        }
+    }
+    Ok(())
+}
+
+/// Scans top-level & nested ignored files/directories and groups them deterministically with counts.
+#[must_use]
+pub fn scan_ignored_groups(repo_root: &Path) -> BTreeMap<String, usize> {
+    let ignore_rules = load_ignore_rules(repo_root);
+    let mut groups: BTreeMap<String, usize> = BTreeMap::new();
+    scan_ignored_recursive(repo_root, repo_root, &ignore_rules, &mut groups, 0);
+    groups
+}
+
+fn scan_ignored_recursive(
+    root: &Path,
+    dir: &Path,
+    rules: &[IgnoreRule],
+    groups: &mut BTreeMap<String, usize>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = relative_posix_path(root, &path) else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if name_str == ".ag" {
+            *groups
+                .entry(".ag/ (agent-git runtime)".to_string())
+                .or_insert(0) += 1;
+            continue;
+        }
+        if ft.is_dir() {
+            if is_ignored(&rel, true, rules) {
+                let key = format!("{rel}/");
+                let count = std::fs::read_dir(&path).map_or(1, Iterator::count).max(1);
+                *groups.entry(key).or_insert(0) += count;
+            } else {
+                scan_ignored_recursive(root, &path, rules, groups, depth + 1);
+            }
+        } else if ft.is_file() && is_ignored(&rel, false, rules) {
+            let ext = path.extension().map_or_else(
+                || "other".to_string(),
+                |e| format!("*.{}", e.to_string_lossy()),
+            );
+            *groups.entry(ext).or_insert(0) += 1;
+        }
+    }
+}
+
+/// Computes an AST-first diff summary comparing a session worktree against `base_commit`.
+///
+/// When `use_ast` is `true` and `ast-leases` is compiled in, populates `changed_symbols` per modified Rust file;
+/// otherwise gracefully downgrades to file-level status and byte delta statistics.
+///
+/// # Errors
+/// Returns [`AgError::Git`] or [`AgError::Io`] on ODB or filesystem read failure.
+pub fn diff_session_worktree(
+    ctx: &RepoContext,
+    session_id: &str,
+    worktree_path: &Path,
+    base_commit: &str,
+    use_ast: bool,
+) -> AgResult<DiffReport> {
+    let repo = open_repo_fast(&ctx.repo_root)?;
+    let base_oid = parse_oid(base_commit)?;
+    let base_tree_id = commit_tree_id(&repo, base_oid)?;
+    let base_map = flatten_tree(&repo, base_tree_id)?;
+    let worktree_blobs = read_worktree_blobs(worktree_path)?;
+    let wt_map: BTreeMap<String, Vec<u8>> = worktree_blobs
+        .into_iter()
+        .map(|b| (b.path, b.bytes))
+        .collect();
+
+    let ast_enabled = cfg!(feature = "ast-leases") && use_ast;
+    let mut all_paths = BTreeSet::new();
+    all_paths.extend(base_map.keys().cloned());
+    all_paths.extend(wt_map.keys().cloned());
+
+    let mut files = Vec::new();
+    let mut total_diff_bytes: u64 = 0;
+
+    for path in all_paths {
+        match (base_map.get(&path), wt_map.get(&path)) {
+            (None, Some(new_bytes)) => {
+                let delta = u64::try_from(new_bytes.len()).unwrap_or(u64::MAX);
+                total_diff_bytes = total_diff_bytes.saturating_add(delta);
+                let changed_symbols = if ast_enabled {
+                    std::str::from_utf8(new_bytes)
+                        .map(|s| ast::changed_symbols_between(&path, "", s))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                files.push(DiffFileSummary {
+                    path,
+                    status: "added".to_string(),
+                    diff_bytes: delta,
+                    changed_symbols,
+                });
+            }
+            (Some((_, old_oid)), None) => {
+                let old_blob = repo.find_blob(*old_oid).map_err(map_gix_err)?;
+                let delta = u64::try_from(old_blob.data.len()).unwrap_or(u64::MAX);
+                total_diff_bytes = total_diff_bytes.saturating_add(delta);
+                let changed_symbols = if ast_enabled {
+                    std::str::from_utf8(&old_blob.data)
+                        .map(|s| ast::changed_symbols_between(&path, s, ""))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                files.push(DiffFileSummary {
+                    path,
+                    status: "deleted".to_string(),
+                    diff_bytes: delta,
+                    changed_symbols,
+                });
+            }
+            (Some((_, old_oid)), Some(new_bytes)) => {
+                let old_blob = repo.find_blob(*old_oid).map_err(map_gix_err)?;
+                if old_blob.data.as_slice() != new_bytes.as_slice() {
+                    let delta = estimate_blob_diff_bytes(&old_blob.data, new_bytes);
+                    total_diff_bytes = total_diff_bytes.saturating_add(delta);
+                    let changed_symbols = if ast_enabled {
+                        match (
+                            std::str::from_utf8(&old_blob.data),
+                            std::str::from_utf8(new_bytes),
+                        ) {
+                            (Ok(old_s), Ok(new_s)) => {
+                                ast::changed_symbols_between(&path, old_s, new_s)
+                            }
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    files.push(DiffFileSummary {
+                        path,
+                        status: "modified".to_string(),
+                        diff_bytes: delta,
+                        changed_symbols,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    let files_changed = u32::try_from(files.len()).unwrap_or(u32::MAX);
+    Ok(DiffReport {
+        session_id: session_id.to_string(),
+        base_commit: base_commit.to_string(),
+        files_changed,
+        diff_bytes: total_diff_bytes,
+        ast_enabled,
+        files,
+    })
 }
 
 fn open_repo(path: &Path) -> AgResult<gix::Repository> {
     gix::open(path).map_err(map_gix_err)
+}
+
+/// Opens a Git repository without loading global/system Git config files (sub-ms read-only ODB/ref hot path).
+fn open_repo_fast(path: &Path) -> AgResult<gix::Repository> {
+    gix::open_opts(path, gix::open::Options::isolated()).map_err(map_gix_err)
 }
 
 fn parse_oid(hex: &str) -> AgResult<ObjectId> {

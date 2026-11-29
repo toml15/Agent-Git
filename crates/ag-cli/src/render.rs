@@ -4,9 +4,11 @@
 use ag_core::output_budget::enforce_output_budget;
 use ag_core::store::Store;
 use ag_types::{
-    AgError, AgResult, CheckStatus, Checkpoint, CheckpointRollbackReport, CommandErrorPayload,
-    CommandOutput, Config, DoctorReport, InitReport, OutputBudget, OutputFormat, OutputSliceReport,
-    PhaseTimings, PromoteReport, Session, SessionDiscardReport, SessionStartReport, VerifyReport,
+    AgError, AgResult, AnalyzeReport, BusEvent, BusPollReport, CheckStatus, Checkpoint,
+    CheckpointRollbackReport, CommandErrorPayload, CommandOutput, Config, ConflictTicket,
+    DiffReport, DoctorReport, InitReport, Lease, LeaseClaimReport, LeaseReleaseReport, MapReport,
+    OutputBudget, OutputFormat, OutputSliceReport, PhaseTimings, PromoteReport, Session,
+    SessionDiscardReport, SessionStartReport, StatsReport, VerifyReport,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -26,6 +28,14 @@ pub struct RenderContext<'a> {
     pub pre_full_ref: Option<&'a str>,
 }
 
+/// Measured emission byte statistics returned by [`emit_success`] for local telemetry.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmitStats {
+    pub output_bytes: u64,
+    pub raw_est_bytes: u64,
+    pub truncated: bool,
+}
+
 /// Writes a successful command output to `stdout` (and optional `--timing` summary to `stderr`).
 ///
 /// # Errors
@@ -34,12 +44,13 @@ pub fn emit_success<T: Serialize>(
     ctx: &RenderContext<'_>,
     data: &T,
     human_text: &str,
-) -> AgResult<()> {
+) -> AgResult<EmitStats> {
     let show_timing = ctx.config.observability.timing;
-
-    match ctx.format {
+    let stats = match ctx.format {
         OutputFormat::Human => {
             let mut rendered = human_text.to_string();
+            let raw_len = rendered.len();
+            let mut was_truncated = ctx.pre_truncated;
             if ctx.budget.explicit
                 && ctx.budget.is_bounded()
                 && rendered.len() > ctx.budget.max_bytes
@@ -53,11 +64,17 @@ pub fn emit_success<T: Serialize>(
                     ctx.config.limits.max_event_retention_days,
                 )?;
                 rendered = truncated.content;
+                was_truncated = true;
                 if let Some(ref_id) = truncated.full_ref {
                     let _ = write!(rendered, "\n[full output stored in {ref_id}]");
                 }
             }
             write_stdout_line(&rendered)?;
+            EmitStats {
+                output_bytes: u64::try_from(rendered.len()).unwrap_or(u64::MAX),
+                raw_est_bytes: u64::try_from(raw_len).unwrap_or(u64::MAX),
+                truncated: was_truncated,
+            }
         }
         OutputFormat::Json | OutputFormat::Compact | OutputFormat::Jsonl => {
             let mut envelope = CommandOutput::ok(ctx.command, ctx.backend, data);
@@ -70,10 +87,13 @@ pub fn emit_success<T: Serialize>(
             }
 
             let serialized = serialize_envelope(&envelope, ctx.format)?;
+            let raw_len = serialized.len();
             let enforce = matches!(ctx.format, OutputFormat::Compact) || ctx.budget.explicit;
+            let mut was_truncated = ctx.pre_truncated;
 
             let final_json =
                 if enforce && ctx.budget.is_bounded() && serialized.len() > ctx.budget.max_bytes {
+                    was_truncated = true;
                     let truncated = enforce_output_budget(
                         &serialized,
                         ctx.budget,
@@ -105,14 +125,19 @@ pub fn emit_success<T: Serialize>(
                 };
 
             write_stdout_line(&final_json)?;
+            EmitStats {
+                output_bytes: u64::try_from(final_json.len()).unwrap_or(u64::MAX),
+                raw_est_bytes: u64::try_from(raw_len).unwrap_or(u64::MAX),
+                truncated: was_truncated,
+            }
         }
-    }
+    };
 
     if show_timing && !ctx.timings.is_empty() {
         emit_timing_stderr(ctx.timings);
     }
 
-    Ok(())
+    Ok(stats)
 }
 
 /// Emits a structured error (to `stdout` in machine formats, or `stderr` in `human` mode).
@@ -400,6 +425,246 @@ pub fn format_promote_human(report: &PromoteReport) -> String {
 #[must_use]
 pub fn format_output_slice_human(report: &OutputSliceReport) -> String {
     report.content.clone()
+}
+
+/// Formats [`MapReport`] for human-readable output.
+#[must_use]
+pub fn format_map_human(report: &MapReport) -> String {
+    let mut out = String::new();
+    let short_head = &report.map.head[..report.map.head.len().min(7)];
+    let _ = writeln!(
+        out,
+        "Repository map: branch=`{}` head=`{short_head}` tracked={} drift={} missing_annotations={}",
+        report.map.branch,
+        report.total_tracked_files,
+        report.drift_detected,
+        report.missing_annotations.len()
+    );
+    if !report.wrote_files.is_empty() {
+        let _ = writeln!(out, "  wrote: {}", report.wrote_files.join(", "));
+    }
+    if !report.map.active_leases.is_empty() {
+        let _ = writeln!(out, "  active leases: {}", report.map.active_leases.len());
+    }
+    for f in &report.map.files {
+        let mut line = format!("  - {}", f.path);
+        if let Some(role) = &f.role {
+            let _ = write!(line, " — {role}");
+        }
+        if !f.symbols.is_empty() {
+            let _ = write!(line, " [{}]", f.symbols.join(", "));
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    out.trim_end().to_string()
+}
+
+/// Formats [`DiffReport`] for human-readable output.
+#[must_use]
+pub fn format_diff_human(report: &DiffReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Diff summary for {} (files_changed={}, diff_bytes={}, ast={})",
+        report.session_id, report.files_changed, report.diff_bytes, report.ast_enabled
+    );
+    for f in &report.files {
+        let mut line = format!("  [{}] {} ({}B)", f.status, f.path, f.diff_bytes);
+        if !f.changed_symbols.is_empty() {
+            let _ = write!(line, " symbols: {}", f.changed_symbols.join(", "));
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    out.trim_end().to_string()
+}
+
+/// Formats [`LeaseClaimReport`] for human-readable output.
+#[must_use]
+pub fn format_lease_claim_human(report: &LeaseClaimReport) -> String {
+    let mut out = format!(
+        "Claimed {} lease(s) (overlaps={})",
+        report.leases.len(),
+        report.overlaps.len()
+    );
+    for l in &report.leases {
+        let sym = l.symbol_name.as_deref().unwrap_or("*");
+        let _ = write!(out, "\n  [{}] {}:{} ({})", l.id, l.file_path, sym, l.intent);
+    }
+    for o in &report.overlaps {
+        let sym = o.symbol_name.as_deref().unwrap_or("*");
+        let _ = write!(
+            out,
+            "\n  WARN overlap with {} on {}:{} — \"{}\"",
+            o.session_id, o.file_path, sym, o.intent
+        );
+    }
+    out
+}
+
+/// Formats [`LeaseReleaseReport`] for human-readable output.
+#[must_use]
+pub fn format_lease_release_human(report: &LeaseReleaseReport) -> String {
+    format!(
+        "Released {} lease(s) for session {}",
+        report.released_count, report.session_id
+    )
+}
+
+/// Formats active [`Lease`]s for human-readable output.
+#[must_use]
+pub fn format_lease_list_human(leases: &[Lease]) -> String {
+    if leases.is_empty() {
+        return "No active leases.".to_string();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<32} {:<28} {:<16} INTENT",
+        "SESSION", "FILE", "SYMBOL"
+    );
+    for l in leases {
+        let sym = l.symbol_name.as_deref().unwrap_or("*");
+        let _ = writeln!(
+            out,
+            "{:<32} {:<28} {:<16} {}",
+            l.session_id, l.file_path, sym, l.intent
+        );
+    }
+    out.trim_end().to_string()
+}
+
+/// Formats a published [`BusEvent`] for human-readable output.
+#[must_use]
+pub fn format_bus_publish_human(ev: &BusEvent) -> String {
+    format!(
+        "Published event seq={} topic={} sender={}",
+        ev.seq, ev.topic, ev.sender_session
+    )
+}
+
+/// Formats [`BusPollReport`] for human-readable output.
+#[must_use]
+pub fn format_bus_poll_human(report: &BusPollReport) -> String {
+    let mut out = format!(
+        "Polled {} event(s) (latest_seq={}, truncated={})",
+        report.events.len(),
+        report.latest_seq,
+        report.truncated
+    );
+    for ev in &report.events {
+        let _ = write!(
+            out,
+            "\n  #{} [{}] from {}: {}",
+            ev.seq, ev.topic, ev.sender_session, ev.payload_json
+        );
+    }
+    out
+}
+
+/// Formats a single [`ConflictTicket`] for human-readable output.
+#[must_use]
+pub fn format_ticket_human(t: &ConflictTicket) -> String {
+    format!(
+        "Ticket {} [{:?}] file={} sessions=({}, {}) rounds={}/{}",
+        t.id, t.status, t.file_path, t.session_a, t.session_b, t.rounds_used, t.max_rounds
+    )
+}
+
+/// Formats a list of [`ConflictTicket`]s for human-readable output.
+#[must_use]
+pub fn format_ticket_list_human(tickets: &[ConflictTicket]) -> String {
+    if tickets.is_empty() {
+        return "No conflict tickets found.".to_string();
+    }
+    let mut out = String::new();
+    for t in tickets {
+        let _ = writeln!(out, "{}", format_ticket_human(t));
+    }
+    out.trim_end().to_string()
+}
+
+/// Formats [`StatsReport`] for human-readable output.
+#[must_use]
+pub fn format_stats_human(report: &StatsReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "agent-git stats (window={}s, commands={}, checkpoints={}, promotion_rate={:.1}%)",
+        report.since_s, report.total_commands, report.total_checkpoints, report.promotion_rate_pct
+    );
+    let _ = writeln!(
+        out,
+        "  sessions: active={} promoted={} discarded={} rollbacks={}",
+        report.sessions_active,
+        report.sessions_promoted,
+        report.sessions_discarded,
+        report.rollback_events
+    );
+    let _ = writeln!(
+        out,
+        "  storage:  db={}B wal={}B",
+        report.db_bytes, report.wal_bytes
+    );
+    let ts = &report.token_savings;
+    let _ = writeln!(
+        out,
+        "  tokens:   emitted={}B raw_est={}B saved={}B (~{} tokens, {:.1}%) truncations={}",
+        ts.total_output_bytes,
+        ts.total_raw_est_bytes,
+        ts.saved_bytes,
+        ts.saved_tokens_est,
+        ts.savings_pct,
+        ts.truncation_events
+    );
+    if !report.latency_by_command.is_empty() {
+        let _ = writeln!(out, "\nLatency (ms):");
+        for l in &report.latency_by_command {
+            let _ = writeln!(
+                out,
+                "  {:<22} ({:<6}) n={:<4} p50={:.2} p95={:.2} max={:.2}",
+                l.command, l.backend, l.count, l.p50_ms, l.p95_ms, l.max_ms
+            );
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Formats [`AnalyzeReport`] for human-readable output.
+#[must_use]
+pub fn format_analyze_human(report: &AnalyzeReport) -> String {
+    let mut out = String::new();
+    let scope = report.session_id.as_deref().unwrap_or("all sessions");
+    let _ = writeln!(out, "agent-git analyze ({scope})");
+    let _ = writeln!(
+        out,
+        "  verify:  runs={} failures={}",
+        report.verify_runs, report.verify_failures
+    );
+    let _ = writeln!(
+        out,
+        "  comms:   bus_events={} tickets(open={}, resolved={}, escalated={})",
+        report.bus_events_count,
+        report.tickets_open,
+        report.tickets_resolved,
+        report.tickets_escalated
+    );
+    if !report.phase_ms.is_empty() {
+        let _ = writeln!(out, "  phases (ms):");
+        for (phase, ms) in &report.phase_ms {
+            let _ = writeln!(out, "    {phase:<12} {ms:.2}");
+        }
+    }
+    if !report.hotspots.is_empty() {
+        let _ = writeln!(out, "  hotspots:");
+        for h in &report.hotspots {
+            let _ = writeln!(
+                out,
+                "    {} (claims={}, tickets={})",
+                h.file_path, h.claim_count, h.ticket_count
+            );
+        }
+    }
+    out.trim_end().to_string()
 }
 
 fn serialize_envelope<T: Serialize>(

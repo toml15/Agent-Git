@@ -29,14 +29,14 @@ Implement strictly **one phase at a time** as a vertical, fully tested slice. Do
 
 ## Phase 2: Deterministic Repo Map (`ag map`), Leases, Pull-Comms & Analysis
 **Goal:** Conflict-free repo context, multi-agent safety, and deep observability even without a daemon.
-- [ ] `feature = "repo-map"`: Implement `ag map` (`--write`, `--check`, `--format compact`) scanning `gix` HEAD/tree, grouped ignored files, and language-agnostic `@ag:role`/`@ag:gotcha` headers (first 30 lines), preserving `<!-- ag:manual -->` blocks and supporting modular file splitting above `split_threshold_files`.
-- [ ] Hook `ag map` into `ag promote` (`auto_update_on_promote = true`) for conflict-free regeneration and into `ag verify` (`verify_mode = "off" | "warn" | "strict"`).
-- [ ] **Dogfooding:** Add `@ag:role` comments to `agent-git`'s own crates and run `ag map --write` to generate `STRUCTURE.md` for Phases 3 & 4.
-- [ ] `ag lease claim|release|list`: Atomic SQLite file-level leases with TTL and contextual overlap warnings; overlay active leases onto `ag map --format compact`.
-- [ ] `feature = "ast-leases"`: `tree-sitter` symbol extraction for function/struct-level lease checks and `ag diff --summary` (AST-first changed symbol list).
-- [ ] `feature = "comms"`: Pull-based `ag bus publish` / `ag bus poll --since <seq>` + `ag ticket` conflict tickets backed by SQLite WAL.
-- [ ] `feature = "analyze"`: Local telemetry recording (`output_bytes` vs. `raw_est_bytes`) + `ag stats` (incl. token savings) and `ag analyze [session-id]`.
-- [ ] `--trace-out <path>`: Export Chrome Trace / JSONL spans.
+- [x] `feature = "repo-map"`: Implement `ag map` (`--write`, `--check`, `--format compact`) scanning `gix` HEAD/tree, grouped ignored files, and language-agnostic `@ag:role`/`@ag:gotcha` headers (first 30 lines), preserving `<!-- ag:manual -->` blocks and supporting modular file splitting above `split_threshold_files`.
+- [x] Hook `ag map` into `ag promote` (`auto_update_on_promote = true`) for conflict-free regeneration and into `ag verify` (`verify_mode = "off" | "warn" | "strict"`).
+- [x] **Dogfooding:** Add `@ag:role` comments to `agent-git`'s own crates and run `ag map --write` to generate `STRUCTURE.md` for Phases 3 & 4.
+- [x] `ag lease claim|release|list`: Atomic SQLite file-level leases with TTL and contextual overlap warnings; overlay active leases onto `ag map --format compact`.
+- [x] `feature = "ast-leases"`: `tree-sitter` symbol extraction for function/struct-level lease checks and `ag diff --summary` (AST-first changed symbol list).
+- [x] `feature = "comms"`: Pull-based `ag bus publish` / `ag bus poll --since <seq>` + `ag ticket` conflict tickets backed by SQLite WAL.
+- [x] `feature = "analyze"`: Local telemetry recording (`output_bytes` vs. `raw_est_bytes`) + `ag stats` (incl. token savings) and `ag analyze [session-id]`.
+- [x] `--trace-out <path>`: Export Chrome Trace / JSONL spans.
 - **DoD:** `ag map` runs in < 20 ms on the repo; two concurrent CLI processes claiming the same file/symbol receive deterministic overlap metadata; disabling `comms` or `repo-map` returns exit code `6` (`FEATURE_DISABLED`).
 
 ---

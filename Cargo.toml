@@ -34,7 +34,7 @@ ulid = "1.1"
 # CLI & Observability
 clap = { version = "4.5", features = ["derive", "env"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi", "registry"] }
 
 # Storage & Git (strictly minimal features — see docs/EFFICIENCY.md)
 rusqlite = { version = "0.32", features = ["bundled"] }

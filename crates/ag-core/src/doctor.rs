@@ -265,27 +265,61 @@ pub fn run_doctor(
         });
     }
 
-    // Check repo_map status (zero-cost skip if disabled)
+    // Check repo_map status (drift + missing @ag:role count; zero-cost skip if disabled)
     if resolved.config.features.repo_map && compile_features.repo_map {
-        let map_path = ctx.repo_root.join(&resolved.config.repo_map.output_path);
-        if map_path.is_file() {
-            checks.push(DoctorCheck {
-                name: "repo_map".to_string(),
-                status: CheckStatus::Ok,
-                message: format!("Repository map present at {}", map_path.display()),
-                hint: None,
-            });
-        } else {
-            checks.push(DoctorCheck {
-                name: "repo_map".to_string(),
-                status: CheckStatus::Ok,
-                message: format!(
-                    "Repository map `{}` not generated yet (available in Phase 2 `ag map --write`)",
-                    resolved.config.repo_map.output_path
-                ),
-                hint: None,
-            });
+        #[cfg(feature = "repo-map")]
+        {
+            match crate::map::generate_repo_map(
+                &ctx,
+                &resolved.config,
+                None,
+                ag_types::MapOptions {
+                    write: false,
+                    check: true,
+                    include_leases: false,
+                },
+            ) {
+                Ok(map_report) => {
+                    let missing = map_report.missing_annotations.len();
+                    let status = if map_report.drift_detected
+                        || (resolved.config.repo_map.require_annotations && missing > 0)
+                    {
+                        CheckStatus::Warn
+                    } else {
+                        CheckStatus::Ok
+                    };
+                    let drift_label = if map_report.drift_detected {
+                        "drift detected"
+                    } else {
+                        "up-to-date"
+                    };
+                    checks.push(DoctorCheck {
+                        name: "repo_map".to_string(),
+                        status,
+                        message: format!(
+                            "`{}` {drift_label} (tracked={}, missing @ag:role={missing})",
+                            resolved.config.repo_map.output_path, map_report.total_tracked_files
+                        ),
+                        hint: map_report.drift_detected.then(|| {
+                            "Run `ag map --write` to regenerate deterministic blocks.".to_string()
+                        }),
+                    });
+                }
+                Err(err) => checks.push(DoctorCheck {
+                    name: "repo_map".to_string(),
+                    status: CheckStatus::Warn,
+                    message: format!("Repo-map check skipped: {err}"),
+                    hint: None,
+                }),
+            }
         }
+        #[cfg(not(feature = "repo-map"))]
+        checks.push(DoctorCheck {
+            name: "repo_map".to_string(),
+            status: CheckStatus::Skipped,
+            message: "repo-map not compiled into this binary".to_string(),
+            hint: None,
+        });
     } else {
         tracing::trace!(feature = "repo_map", "skipped disabled hook");
         checks.push(DoctorCheck {

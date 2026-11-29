@@ -1,11 +1,17 @@
-//! @ag:role `CoordBackend` trait and synchronous `DirectBackend` orchestrating sessions, checkpoints, verify, and promote.
-//! @ag:gotcha Must stay 100% synchronous and enforce runtime feature gates (`FeatureDisabled` exit code 6).
+//! @ag:role `CoordBackend` trait and synchronous `DirectBackend` orchestrating sessions, checkpoints, maps, leases, comms, verify, promote, and analytics.
+//! @ag:gotcha Must stay 100% synchronous and enforce compile-time + runtime feature gates (`FeatureDisabled` exit code 6).
 
+#[cfg(feature = "repo-map")]
+use ag_types::VerifyCommandResult;
 use ag_types::{
-    new_prefixed_id, AgError, AgResult, Checkpoint, CheckpointCreateRequest,
-    CheckpointRollbackReport, CheckpointRollbackRequest, Config, OutputSliceReport, PromoteReport,
-    PromoteRequest, Session, SessionDiscardReport, SessionStartReport, SessionStartRequest,
-    SessionStatus, VerifyReport, VerifyRunRequest, VerifyStatus,
+    new_prefixed_id, AgError, AgResult, AnalyzeReport, BusEvent, BusPollReport, BusPollRequest,
+    BusPublishRequest, Checkpoint, CheckpointCreateRequest, CheckpointRollbackReport,
+    CheckpointRollbackRequest, Config, ConflictTicket, DiffReport, DiffRequest, Lease,
+    LeaseClaimReport, LeaseClaimRequest, LeaseReleaseReport, MapOptions, MapReport,
+    OutputSliceReport, PromoteReport, PromoteRequest, RepoMapVerifyMode, Session,
+    SessionDiscardReport, SessionStartReport, SessionStartRequest, SessionStatus, StatsReport,
+    TicketOpenRequest, TicketReplyRequest, TicketStatus, VerifyReport, VerifyRunRequest,
+    VerifyStatus,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -79,6 +85,84 @@ pub trait CoordBackend {
         offset: usize,
         limit: Option<usize>,
     ) -> AgResult<OutputSliceReport>;
+
+    /// Generates, checks, or writes the deterministic repository structure map (`ag map`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `repo-map` is disabled, or Git/IO errors.
+    fn repo_map(&self, opts: MapOptions) -> AgResult<MapReport>;
+
+    /// Computes an AST-first diff summary for an active session (`ag diff --summary`).
+    ///
+    /// # Errors
+    /// Returns [`AgError`] if session is missing or Git diff fails.
+    fn diff_session(&self, req: DiffRequest) -> AgResult<DiffReport>;
+
+    /// Atomically claims file-level or AST symbol-level intent leases (`ag lease claim`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`), [`AgError::ConflictDetected`] (`4`), or storage errors.
+    fn lease_claim(&self, req: LeaseClaimRequest) -> AgResult<LeaseClaimReport>;
+
+    /// Releases leases held by `session_id` (`ag lease release`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) or storage errors.
+    fn lease_release(&self, session_id: &str, files: &[String]) -> AgResult<LeaseReleaseReport>;
+
+    /// Lists active non-expired leases (`ag lease list`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) or storage errors.
+    fn lease_list(&self, file_filter: Option<&str>) -> AgResult<Vec<Lease>>;
+
+    /// Publishes an event onto the pull-based SQLite event bus (`ag bus publish`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `comms` is disabled or storage errors.
+    fn bus_publish(&self, req: BusPublishRequest) -> AgResult<BusEvent>;
+
+    /// Polls cursor-paginated events from the SQLite event bus (`ag bus poll`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `comms` is disabled or storage errors.
+    fn bus_poll(&self, req: BusPollRequest) -> AgResult<BusPollReport>;
+
+    /// Opens a conflict ticket between two sessions (`ag ticket open`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `comms` is disabled or storage errors.
+    fn ticket_open(&self, req: TicketOpenRequest) -> AgResult<ConflictTicket>;
+
+    /// Replies to an open conflict ticket (`ag ticket reply`), escalating if `max_rounds` is reached.
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `comms` is disabled or ticket errors.
+    fn ticket_reply(&self, req: TicketReplyRequest) -> AgResult<ConflictTicket>;
+
+    /// Marks a conflict ticket resolved (`ag ticket resolve`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `comms` is disabled or ticket errors.
+    fn ticket_resolve(&self, ticket_id: &str, note: Option<&str>) -> AgResult<ConflictTicket>;
+
+    /// Lists conflict tickets (`ag ticket list`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `comms` is disabled or storage errors.
+    fn ticket_list(&self, status: Option<TicketStatus>) -> AgResult<Vec<ConflictTicket>>;
+
+    /// Aggregates local efficiency & token-savings telemetry (`ag stats`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `analyze` is not compiled in, or storage errors.
+    fn stats(&self, since_s: u64) -> AgResult<StatsReport>;
+
+    /// Generates a post-mortem analysis report (`ag analyze [session-id]`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::FeatureDisabled`] (`6`) when `analyze` is not compiled in, or storage errors.
+    fn analyze(&self, session_id: Option<&str>) -> AgResult<AnalyzeReport>;
 }
 
 /// Zero-overhead synchronous coordination backend talking directly to `gix` and SQLite WAL.
@@ -116,6 +200,16 @@ impl DirectBackend {
             });
         }
         Ok(session)
+    }
+
+    fn ensure_comms_enabled(&self) -> AgResult<()> {
+        ensure_feature_enabled(
+            "comms",
+            cfg!(feature = "comms"),
+            self.config.features.comms,
+            "features.comms",
+            "comms",
+        )
     }
 }
 
@@ -173,7 +267,6 @@ impl CoordBackend for DirectBackend {
         };
 
         if let Err(err) = store.insert_session(&session) {
-            // Roll back created worktree on DB insert failure
             let _ =
                 git::remove_session_worktree(&self.repo_ctx, &session_id, &worktree_path, false);
             return Err(err);
@@ -372,7 +465,6 @@ impl CoordBackend for DirectBackend {
                 })?;
             (ckpt.git_commit, Some(ckpt.seq))
         } else {
-            // Default: roll back to the latest checkpoint if one exists, otherwise session base commit.
             match store.get_latest_checkpoint(&req.session_id)? {
                 Some(ckpt) => (ckpt.git_commit, Some(ckpt.seq)),
                 None => (session.base_commit.clone(), None),
@@ -401,11 +493,11 @@ impl CoordBackend for DirectBackend {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn verify_run(&self, req: VerifyRunRequest) -> AgResult<VerifyReport> {
         let store = self.open_initialized_store()?;
         let session = Self::require_active_session(&store, &req.session_id)?;
 
-        // Resolve checkpoint to attach verify_status and verify_log_ref to (create implicit snapshot if none exists).
         let checkpoint_id = if let Some(explicit_id) = req.checkpoint_id {
             let ckpt = store
                 .get_checkpoint_by_id(&explicit_id)?
@@ -433,13 +525,82 @@ impl CoordBackend for DirectBackend {
             None
         };
 
-        let report = run_verify_commands(
+        #[cfg_attr(not(feature = "repo-map"), allow(unused_mut))]
+        let mut report = run_verify_commands(
             &session,
             checkpoint_id.as_deref(),
             req.full_log,
             &self.config,
             &store,
         )?;
+
+        // Optional repo-map drift / annotation check hook (`verify_mode = "off" | "warn" | "strict"`)
+        #[cfg(feature = "repo-map")]
+        if self.config.features.repo_map
+            && self.config.repo_map.verify_mode != RepoMapVerifyMode::Off
+        {
+            let wt_path = PathBuf::from(&session.worktree_path);
+            if let Ok(wt_blobs) = git::read_worktree_blobs(&wt_path) {
+                let existing =
+                    std::fs::read_to_string(wt_path.join(&self.config.repo_map.output_path)).ok();
+                let bundle = crate::map::build_map_bundle(
+                    "session",
+                    &session.base_commit,
+                    &wt_blobs,
+                    BTreeMap::new(),
+                    Vec::new(),
+                    existing.as_deref(),
+                    &self.config,
+                );
+                let missing = bundle.report.missing_annotations;
+                let has_missing_required =
+                    self.config.repo_map.require_annotations && !missing.is_empty();
+                let has_drift = existing.as_ref().is_some_and(|disk| {
+                    bundle
+                        .files
+                        .get(&bundle.report.output_path)
+                        .is_some_and(|exp| disk.replace("\r\n", "\n") != exp.replace("\r\n", "\n"))
+                });
+
+                if has_missing_required || has_drift {
+                    let detail = if has_missing_required {
+                        format!(
+                            "repo_map check failed: {} tracked source file(s) missing @ag:role ({})",
+                            missing.len(),
+                            missing.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "repo_map drift detected in `{}`",
+                            self.config.repo_map.output_path
+                        )
+                    };
+
+                    if self.config.repo_map.verify_mode == RepoMapVerifyMode::Strict {
+                        report.passed = false;
+                        if report.failed_command.is_none() {
+                            report.failed_command = Some("repo_map.check".to_string());
+                        }
+                        report.commands_run.push(VerifyCommandResult {
+                            command: "repo_map.check".to_string(),
+                            exit_code: 5,
+                            passed: false,
+                            timed_out: false,
+                            duration_ms: 0.0,
+                        });
+                        if report.stderr_tail.is_none() {
+                            report.stderr_tail = Some(detail);
+                        }
+                    } else {
+                        tracing::warn!("{detail}");
+                    }
+                }
+            }
+        } else {
+            tracing::trace!(feature = "repo_map", "skipped disabled verify hook");
+        }
+        #[cfg(not(feature = "repo-map"))]
+        let _ = RepoMapVerifyMode::Off;
 
         if let Some(ref ckpt_id) = checkpoint_id {
             let status = if report.passed {
@@ -473,7 +634,6 @@ impl CoordBackend for DirectBackend {
         let store = self.open_initialized_store()?;
         let session = Self::require_active_session(&store, &req.session_id)?;
 
-        // Enforce verification gate unless disabled in config or explicitly skipped
         let verify_status = if !self.config.features.verify_gate || req.skip_verify {
             tracing::trace!(
                 feature = "verify_gate",
@@ -514,12 +674,13 @@ impl CoordBackend for DirectBackend {
         };
 
         let wt_path = PathBuf::from(&session.worktree_path);
-        let promoted_commit = git::promote_session_to_branch(
+        let (promoted_commit, map_updated) = git::promote_session_to_branch(
             &self.repo_ctx,
             &wt_path,
             &session.base_commit,
             &target_branch,
             &req.commit_message,
+            Some(&self.config),
         )?;
 
         let (worktree_removed, _ref_deleted, _archived) =
@@ -531,6 +692,7 @@ impl CoordBackend for DirectBackend {
             target_branch = %target_branch,
             promoted_commit = %promoted_commit,
             worktree_removed,
+            map_updated,
             "promoted session onto target branch"
         );
 
@@ -540,7 +702,7 @@ impl CoordBackend for DirectBackend {
             promoted_commit,
             verify_status,
             worktree_removed,
-            map_updated: false,
+            map_updated,
         })
     }
 
@@ -564,5 +726,277 @@ impl CoordBackend for DirectBackend {
             .ok_or_else(|| AgError::Usage {
                 message: format!("output blob `{ref_id}` not found"),
             })
+    }
+
+    fn repo_map(&self, opts: MapOptions) -> AgResult<MapReport> {
+        ensure_feature_enabled(
+            "repo_map",
+            cfg!(feature = "repo-map"),
+            self.config.features.repo_map,
+            "features.repo_map",
+            "repo-map",
+        )?;
+
+        #[cfg(feature = "repo-map")]
+        {
+            let store = if self.repo_ctx.db_path.is_file() {
+                Store::open(&self.repo_ctx.db_path, self.config.limits.sqlite_cache_kb).ok()
+            } else {
+                None
+            };
+            crate::map::generate_repo_map(&self.repo_ctx, &self.config, store.as_ref(), opts)
+        }
+        #[cfg(not(feature = "repo-map"))]
+        {
+            let _ = opts;
+            Err(AgError::feature_disabled(
+                "repo_map",
+                ag_types::DisabledReason::CompileTime,
+                "Rebuild `ag` with Cargo feature `repo-map` enabled.",
+            ))
+        }
+    }
+
+    fn diff_session(&self, req: DiffRequest) -> AgResult<DiffReport> {
+        let span = tracing::info_span!(
+            "diff_session",
+            session_id = %req.session_id,
+            backend = "direct",
+            op = "diff.summary",
+            summary_only = req.summary_only
+        );
+        let _enter = span.enter();
+
+        let store = self.open_initialized_store()?;
+        let session = Self::require_active_session(&store, &req.session_id)?;
+        let wt_path = PathBuf::from(&session.worktree_path);
+        let use_ast = cfg!(feature = "ast-leases") && self.config.features.ast_leases;
+
+        git::diff_session_worktree(
+            &self.repo_ctx,
+            &req.session_id,
+            &wt_path,
+            &session.base_commit,
+            use_ast,
+        )
+    }
+
+    fn lease_claim(&self, mut req: LeaseClaimRequest) -> AgResult<LeaseClaimReport> {
+        ensure_feature_enabled(
+            "leases",
+            true,
+            self.config.features.leases,
+            "features.leases",
+            "default",
+        )?;
+
+        let span = tracing::info_span!(
+            "lease_claim",
+            session_id = %req.session_id,
+            backend = "direct",
+            op = "lease.claim"
+        );
+        let _enter = span.enter();
+
+        // Graceful downgrade: if ast_leases is disabled, drop symbol granularity to whole-file leases
+        let ast_active = cfg!(feature = "ast-leases") && self.config.features.ast_leases;
+        if !ast_active && !req.symbols.is_empty() {
+            tracing::debug!(
+                "ast_leases disabled; downgrading symbol-level claim to file-level lease"
+            );
+            req.symbols.clear();
+        }
+
+        let mut store = self.open_initialized_store()?;
+        let _ = Self::require_active_session(&store, &req.session_id)?;
+        store.claim_leases(&req)
+    }
+
+    fn lease_release(&self, session_id: &str, files: &[String]) -> AgResult<LeaseReleaseReport> {
+        ensure_feature_enabled(
+            "leases",
+            true,
+            self.config.features.leases,
+            "features.leases",
+            "default",
+        )?;
+
+        let span = tracing::info_span!(
+            "lease_release",
+            session_id,
+            backend = "direct",
+            op = "lease.release"
+        );
+        let _enter = span.enter();
+
+        let mut store = self.open_initialized_store()?;
+        let released_count = store.release_leases(session_id, files)?;
+        Ok(LeaseReleaseReport {
+            session_id: session_id.to_string(),
+            released_count,
+        })
+    }
+
+    fn lease_list(&self, file_filter: Option<&str>) -> AgResult<Vec<Lease>> {
+        ensure_feature_enabled(
+            "leases",
+            true,
+            self.config.features.leases,
+            "features.leases",
+            "default",
+        )?;
+
+        let span = tracing::info_span!("lease_list", backend = "direct", op = "lease.list");
+        let _enter = span.enter();
+
+        let store = self.open_initialized_store()?;
+        store.list_active_leases(file_filter)
+    }
+
+    fn bus_publish(&self, req: BusPublishRequest) -> AgResult<BusEvent> {
+        self.ensure_comms_enabled()?;
+
+        let span = tracing::info_span!(
+            "bus_publish",
+            session_id = %req.session_id,
+            backend = "direct",
+            op = "bus.publish",
+            topic = %req.topic
+        );
+        let _enter = span.enter();
+
+        // Validate payload is valid JSON
+        let _: serde_json::Value =
+            serde_json::from_str(&req.payload_json).map_err(|err| AgError::Usage {
+                message: format!("invalid JSON payload for `ag bus publish`: {err}"),
+            })?;
+
+        let store = self.open_initialized_store()?;
+        store.publish_event(
+            &req.session_id,
+            &req.topic,
+            &req.payload_json,
+            req.checkpoint_ref.as_deref(),
+        )
+    }
+
+    fn bus_poll(&self, req: BusPollRequest) -> AgResult<BusPollReport> {
+        self.ensure_comms_enabled()?;
+
+        let span = tracing::info_span!(
+            "bus_poll",
+            backend = "direct",
+            op = "bus.poll",
+            since_seq = req.since_seq
+        );
+        let _enter = span.enter();
+
+        let store = self.open_initialized_store()?;
+        store.poll_events(req.since_seq, &req.topics, req.limit)
+    }
+
+    fn ticket_open(&self, req: TicketOpenRequest) -> AgResult<ConflictTicket> {
+        self.ensure_comms_enabled()?;
+
+        let span = tracing::info_span!(
+            "ticket_open",
+            backend = "direct",
+            op = "ticket.open",
+            file = %req.file_path
+        );
+        let _enter = span.enter();
+
+        let store = self.open_initialized_store()?;
+        store.open_ticket(&req, self.config.limits.conflict_ticket_max_rounds)
+    }
+
+    fn ticket_reply(&self, req: TicketReplyRequest) -> AgResult<ConflictTicket> {
+        self.ensure_comms_enabled()?;
+
+        let span = tracing::info_span!(
+            "ticket_reply",
+            backend = "direct",
+            op = "ticket.reply",
+            ticket_id = %req.ticket_id
+        );
+        let _enter = span.enter();
+
+        let mut store = self.open_initialized_store()?;
+        store.reply_ticket(&req)
+    }
+
+    fn ticket_resolve(&self, ticket_id: &str, note: Option<&str>) -> AgResult<ConflictTicket> {
+        self.ensure_comms_enabled()?;
+
+        let span = tracing::info_span!(
+            "ticket_resolve",
+            backend = "direct",
+            op = "ticket.resolve",
+            ticket_id
+        );
+        let _enter = span.enter();
+
+        let mut store = self.open_initialized_store()?;
+        store.resolve_ticket(ticket_id, note)
+    }
+
+    fn ticket_list(&self, status: Option<TicketStatus>) -> AgResult<Vec<ConflictTicket>> {
+        self.ensure_comms_enabled()?;
+
+        let span = tracing::info_span!("ticket_list", backend = "direct", op = "ticket.list");
+        let _enter = span.enter();
+
+        let store = self.open_initialized_store()?;
+        store.list_tickets(status)
+    }
+
+    fn stats(&self, since_s: u64) -> AgResult<StatsReport> {
+        ensure_feature_enabled(
+            "analyze",
+            cfg!(feature = "analyze"),
+            true,
+            "features.metrics_collection",
+            "analyze",
+        )?;
+
+        #[cfg(feature = "analyze")]
+        {
+            let store = self.open_initialized_store()?;
+            crate::analytics::compute_stats(&self.repo_ctx, &store, since_s)
+        }
+        #[cfg(not(feature = "analyze"))]
+        {
+            let _ = since_s;
+            Err(AgError::feature_disabled(
+                "analyze",
+                ag_types::DisabledReason::CompileTime,
+                "Rebuild `ag` with Cargo feature `analyze` enabled.",
+            ))
+        }
+    }
+
+    fn analyze(&self, session_id: Option<&str>) -> AgResult<AnalyzeReport> {
+        ensure_feature_enabled(
+            "analyze",
+            cfg!(feature = "analyze"),
+            true,
+            "features.metrics_collection",
+            "analyze",
+        )?;
+
+        #[cfg(feature = "analyze")]
+        {
+            let store = self.open_initialized_store()?;
+            crate::analytics::compute_analyze(&store, session_id)
+        }
+        #[cfg(not(feature = "analyze"))]
+        {
+            let _ = session_id;
+            Err(AgError::feature_disabled(
+                "analyze",
+                ag_types::DisabledReason::CompileTime,
+                "Rebuild `ag` with Cargo feature `analyze` enabled.",
+            ))
+        }
     }
 }

@@ -4,11 +4,13 @@
 pub mod migrations;
 
 use ag_types::{
-    AgError, AgResult, Checkpoint, OutputBlobRef, OutputSliceReport, Session, SessionStatus,
-    VerifyStatus,
+    new_prefixed_id, AgError, AgResult, BusEvent, BusPollReport, Checkpoint, ConflictTicket,
+    HotspotEntry, Lease, LeaseClaimReport, LeaseClaimRequest, LeaseOverlap, MetricRecord,
+    OutputBlobRef, OutputSliceReport, Session, SessionStatus, TicketMessage, TicketOpenRequest,
+    TicketReplyRequest, TicketStatus, VerifyStatus,
 };
-use rusqlite::{Connection, ErrorCode, OptionalExtension};
-use std::collections::BTreeSet;
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -515,6 +517,805 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically claims file-level or symbol-level intent leases inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Detects overlapping active peer leases and either returns them as contextual warnings (`strict = false`)
+    /// or aborts with [`AgError::ConflictDetected`] (`strict = true`, exit code `4`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::ConflictDetected`], [`AgError::Storage`], or [`AgError::LockTimeout`].
+    #[allow(clippy::too_many_lines)]
+    pub fn claim_leases(&mut self, req: &LeaseClaimRequest) -> AgResult<LeaseClaimReport> {
+        let now_ms = current_epoch_ms();
+        let ttl_ms = i64::try_from(req.ttl_s.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        let expires_at = now_ms.saturating_add(ttl_ms);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+
+        let normalized_files: Vec<String> =
+            req.files.iter().map(|f| normalize_posix_path(f)).collect();
+
+        // Check active peer leases across all requested files
+        let mut overlaps = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT id, session_id, file_path, symbol_name, intent, expires_at
+                     FROM leases
+                     WHERE file_path = ?1 AND expires_at > ?2 AND session_id != ?3
+                     ORDER BY acquired_at ASC",
+                )
+                .map_err(map_sqlite_err)?;
+
+            for file_path in &normalized_files {
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params![file_path, now_ms, &req.session_id],
+                        |row| {
+                            Ok(LeaseOverlap {
+                                lease_id: row.get(0)?,
+                                session_id: row.get(1)?,
+                                file_path: row.get(2)?,
+                                symbol_name: row.get(3)?,
+                                intent: row.get(4)?,
+                                expires_at: row.get(5)?,
+                            })
+                        },
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                for row in rows {
+                    let peer = row.map_err(map_sqlite_err)?;
+                    let is_overlap = if req.symbols.is_empty() {
+                        true
+                    } else {
+                        match peer.symbol_name.as_deref() {
+                            None => true,
+                            Some(peer_sym) => req.symbols.iter().any(|s| s == peer_sym),
+                        }
+                    };
+                    if is_overlap {
+                        overlaps.push(peer);
+                    }
+                }
+            }
+        }
+
+        if req.strict && !overlaps.is_empty() {
+            let summary: Vec<String> = overlaps
+                .iter()
+                .map(|o| match &o.symbol_name {
+                    Some(sym) => format!("{}::{} (by {})", o.file_path, sym, o.session_id),
+                    None => format!("{} (by {})", o.file_path, o.session_id),
+                })
+                .collect();
+            return Err(AgError::ConflictDetected {
+                message: format!("strict lease overlap detected: {}", summary.join(", ")),
+            });
+        }
+
+        // Insert claimed leases atomically
+        let mut created = Vec::new();
+        {
+            let mut ins = tx
+                .prepare_cached(
+                    "INSERT INTO leases (id, session_id, file_path, symbol_name, intent, acquired_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(map_sqlite_err)?;
+
+            for file_path in &normalized_files {
+                if req.symbols.is_empty() {
+                    let lease = Lease {
+                        id: new_prefixed_id("lse"),
+                        session_id: req.session_id.clone(),
+                        file_path: file_path.clone(),
+                        symbol_name: None,
+                        intent: req.intent.clone(),
+                        acquired_at: now_ms,
+                        expires_at,
+                    };
+                    ins.execute(rusqlite::params![
+                        &lease.id,
+                        &lease.session_id,
+                        &lease.file_path,
+                        &lease.symbol_name,
+                        &lease.intent,
+                        lease.acquired_at,
+                        lease.expires_at,
+                    ])
+                    .map_err(map_sqlite_err)?;
+                    created.push(lease);
+                } else {
+                    for sym in &req.symbols {
+                        let lease = Lease {
+                            id: new_prefixed_id("lse"),
+                            session_id: req.session_id.clone(),
+                            file_path: file_path.clone(),
+                            symbol_name: Some(sym.clone()),
+                            intent: req.intent.clone(),
+                            acquired_at: now_ms,
+                            expires_at,
+                        };
+                        ins.execute(rusqlite::params![
+                            &lease.id,
+                            &lease.session_id,
+                            &lease.file_path,
+                            &lease.symbol_name,
+                            &lease.intent,
+                            lease.acquired_at,
+                            lease.expires_at,
+                        ])
+                        .map_err(map_sqlite_err)?;
+                        created.push(lease);
+                    }
+                }
+            }
+        }
+
+        tx.commit().map_err(map_sqlite_err)?;
+
+        Ok(LeaseClaimReport {
+            granted: true,
+            leases: created,
+            overlaps,
+        })
+    }
+
+    /// Releases active leases held by `session_id` (all leases if `files` is empty, otherwise only matching files).
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] or [`AgError::LockTimeout`] on delete failure.
+    pub fn release_leases(&mut self, session_id: &str, files: &[String]) -> AgResult<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let mut total = 0;
+        if files.is_empty() {
+            total += tx
+                .execute("DELETE FROM leases WHERE session_id = ?1", [session_id])
+                .map_err(map_sqlite_err)?;
+        } else {
+            for f in files {
+                let norm = normalize_posix_path(f);
+                total += tx
+                    .execute(
+                        "DELETE FROM leases WHERE session_id = ?1 AND file_path = ?2",
+                        rusqlite::params![session_id, norm],
+                    )
+                    .map_err(map_sqlite_err)?;
+            }
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(total)
+    }
+
+    /// Lists all non-expired active leases (optionally filtered to a single repo-relative path).
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn list_active_leases(&self, file_filter: Option<&str>) -> AgResult<Vec<Lease>> {
+        let now_ms = current_epoch_ms();
+        let mut out = Vec::new();
+        if let Some(raw_file) = file_filter {
+            let norm = normalize_posix_path(raw_file);
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, session_id, file_path, symbol_name, intent, acquired_at, expires_at
+                     FROM leases WHERE expires_at > ?1 AND file_path = ?2 ORDER BY acquired_at ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params![now_ms, norm], row_to_lease)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, session_id, file_path, symbol_name, intent, acquired_at, expires_at
+                     FROM leases WHERE expires_at > ?1 ORDER BY file_path ASC, acquired_at ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params![now_ms], row_to_lease)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Publishes an event onto the pull-based SQLite WAL event bus (`events` table).
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] or [`AgError::LockTimeout`] on insert failure.
+    pub fn publish_event(
+        &self,
+        sender_session: &str,
+        topic: &str,
+        payload_json: &str,
+        checkpoint_ref: Option<&str>,
+    ) -> AgResult<BusEvent> {
+        let now_ms = current_epoch_ms();
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO events (topic, sender_session, checkpoint_ref, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(map_sqlite_err)?;
+        stmt.execute(rusqlite::params![
+            topic,
+            sender_session,
+            checkpoint_ref,
+            payload_json,
+            now_ms,
+        ])
+        .map_err(map_sqlite_err)?;
+        let seq = self.conn.last_insert_rowid();
+        Ok(BusEvent {
+            seq,
+            topic: topic.to_string(),
+            sender_session: sender_session.to_string(),
+            checkpoint_ref: checkpoint_ref.map(ToOwned::to_owned),
+            payload_json: payload_json.to_string(),
+            created_at: now_ms,
+        })
+    }
+
+    /// Polls cursor-paginated events strictly greater than `since_seq` with an explicit `LIMIT`.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn poll_events(
+        &self,
+        since_seq: i64,
+        topics: &[String],
+        limit: usize,
+    ) -> AgResult<BusPollReport> {
+        let effective_limit = limit.clamp(1, 500);
+        let fetch_limit = i64::try_from(effective_limit.saturating_add(1)).unwrap_or(501);
+
+        let mut events = Vec::new();
+        if topics.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT seq, topic, sender_session, checkpoint_ref, payload_json, created_at
+                     FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params![since_seq, fetch_limit], row_to_event)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                events.push(row.map_err(map_sqlite_err)?);
+            }
+        } else {
+            // Bounded scan with in-memory topic filter while preserving cursor pagination
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT seq, topic, sender_session, checkpoint_ref, payload_json, created_at
+                     FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+                )
+                .map_err(map_sqlite_err)?;
+            let scan_cap = fetch_limit.saturating_mul(4).min(2000);
+            let rows = stmt
+                .query_map(rusqlite::params![since_seq, scan_cap], row_to_event)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let ev = row.map_err(map_sqlite_err)?;
+                if topics.iter().any(|t| t == &ev.topic) {
+                    events.push(ev);
+                    if events.len() > effective_limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let truncated = events.len() > effective_limit;
+        if truncated {
+            events.truncate(effective_limit);
+        }
+        let latest_seq = events.last().map_or(since_seq, |e| e.seq);
+
+        Ok(BusPollReport {
+            events,
+            latest_seq,
+            truncated,
+        })
+    }
+
+    /// Opens a multi-agent conflict ticket with round 0 initial message.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] or [`AgError::Serialization`] on failure.
+    pub fn open_ticket(
+        &self,
+        req: &TicketOpenRequest,
+        default_max_rounds: u32,
+    ) -> AgResult<ConflictTicket> {
+        let now_ms = current_epoch_ms();
+        let id = new_prefixed_id("tkt");
+        let max_rounds = req.max_rounds.unwrap_or(default_max_rounds);
+        let file_path = normalize_posix_path(&req.file_path);
+
+        let initial_msgs = vec![TicketMessage {
+            round: 0,
+            sender_session: req.session_a.clone(),
+            message: req.message.clone(),
+            created_at: now_ms,
+        }];
+        let messages_json =
+            serde_json::to_string(&initial_msgs).map_err(|err| AgError::Serialization {
+                message: err.to_string(),
+            })?;
+
+        self.conn
+            .execute(
+                "INSERT INTO conflict_tickets (id, file_path, session_a, session_b, status, rounds_used, max_rounds, messages_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', 0, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    &id,
+                    &file_path,
+                    &req.session_a,
+                    &req.session_b,
+                    i64::from(max_rounds),
+                    &messages_json,
+                    now_ms,
+                    now_ms,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+
+        Ok(ConflictTicket {
+            id,
+            file_path,
+            session_a: req.session_a.clone(),
+            session_b: req.session_b.clone(),
+            status: TicketStatus::Open,
+            rounds_used: 0,
+            max_rounds,
+            messages_json,
+            created_at: now_ms,
+            updated_at: now_ms,
+        })
+    }
+
+    /// Appends a reply round to an open conflict ticket, auto-escalating when `rounds_used >= max_rounds`.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Usage`] if ticket does not exist or is already closed/escalated.
+    pub fn reply_ticket(&mut self, req: &TicketReplyRequest) -> AgResult<ConflictTicket> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+
+        let mut ticket: ConflictTicket = tx
+            .query_row(
+                "SELECT id, file_path, session_a, session_b, status, rounds_used, max_rounds, messages_json, created_at, updated_at
+                 FROM conflict_tickets WHERE id = ?1",
+                [&req.ticket_id],
+                row_to_ticket,
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .ok_or_else(|| AgError::Usage {
+                message: format!("conflict ticket `{}` not found", req.ticket_id),
+            })?;
+
+        if ticket.status != TicketStatus::Open {
+            return Err(AgError::Usage {
+                message: format!(
+                    "conflict ticket `{}` is already {:?} and cannot accept replies",
+                    ticket.id, ticket.status
+                ),
+            });
+        }
+
+        let now_ms = current_epoch_ms();
+        let next_round = ticket.rounds_used.saturating_add(1);
+        let mut msgs: Vec<TicketMessage> =
+            serde_json::from_str(&ticket.messages_json).unwrap_or_default();
+        msgs.push(TicketMessage {
+            round: next_round,
+            sender_session: req.sender_session.clone(),
+            message: req.message.clone(),
+            created_at: now_ms,
+        });
+
+        let new_status = if next_round >= ticket.max_rounds {
+            TicketStatus::Escalated
+        } else {
+            TicketStatus::Open
+        };
+        let messages_json = serde_json::to_string(&msgs).map_err(|err| AgError::Serialization {
+            message: err.to_string(),
+        })?;
+
+        tx.execute(
+            "UPDATE conflict_tickets SET status = ?1, rounds_used = ?2, messages_json = ?3, updated_at = ?4 WHERE id = ?5",
+            rusqlite::params![
+                ticket_status_to_str(new_status),
+                i64::from(next_round),
+                &messages_json,
+                now_ms,
+                &ticket.id,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+
+        ticket.status = new_status;
+        ticket.rounds_used = next_round;
+        ticket.messages_json = messages_json;
+        ticket.updated_at = now_ms;
+        Ok(ticket)
+    }
+
+    /// Marks a conflict ticket as `resolved` (optionally appending a resolution note).
+    ///
+    /// # Errors
+    /// Returns [`AgError::Usage`] if ticket does not exist.
+    pub fn resolve_ticket(
+        &mut self,
+        ticket_id: &str,
+        note: Option<&str>,
+    ) -> AgResult<ConflictTicket> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+
+        let mut ticket: ConflictTicket = tx
+            .query_row(
+                "SELECT id, file_path, session_a, session_b, status, rounds_used, max_rounds, messages_json, created_at, updated_at
+                 FROM conflict_tickets WHERE id = ?1",
+                [ticket_id],
+                row_to_ticket,
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .ok_or_else(|| AgError::Usage {
+                message: format!("conflict ticket `{ticket_id}` not found"),
+            })?;
+
+        let now_ms = current_epoch_ms();
+        if let Some(res_note) = note {
+            let mut msgs: Vec<TicketMessage> =
+                serde_json::from_str(&ticket.messages_json).unwrap_or_default();
+            msgs.push(TicketMessage {
+                round: ticket.rounds_used,
+                sender_session: "resolved".to_string(),
+                message: res_note.to_string(),
+                created_at: now_ms,
+            });
+            ticket.messages_json =
+                serde_json::to_string(&msgs).map_err(|err| AgError::Serialization {
+                    message: err.to_string(),
+                })?;
+        }
+
+        ticket.status = TicketStatus::Resolved;
+        ticket.updated_at = now_ms;
+
+        tx.execute(
+            "UPDATE conflict_tickets SET status = 'resolved', messages_json = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![&ticket.messages_json, now_ms, &ticket.id],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(ticket)
+    }
+
+    /// Lists conflict tickets (optionally filtered by [`TicketStatus`]).
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn list_tickets(
+        &self,
+        status_filter: Option<TicketStatus>,
+    ) -> AgResult<Vec<ConflictTicket>> {
+        let mut out = Vec::new();
+        if let Some(status) = status_filter {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, file_path, session_a, session_b, status, rounds_used, max_rounds, messages_json, created_at, updated_at
+                     FROM conflict_tickets WHERE status = ?1 ORDER BY created_at ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([ticket_status_to_str(status)], row_to_ticket)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, file_path, session_a, session_b, status, rounds_used, max_rounds, messages_json, created_at, updated_at
+                     FROM conflict_tickets ORDER BY created_at ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt.query_map([], row_to_ticket).map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records a single command telemetry metric row into SQLite `metrics`.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] or [`AgError::LockTimeout`] on insert failure.
+    pub fn record_metric(&self, rec: &MetricRecord) -> AgResult<()> {
+        let now_ms = current_epoch_ms();
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO metrics (command, backend, session_id, duration_us, exit_code, output_bytes, raw_est_bytes, extra_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .map_err(map_sqlite_err)?;
+        stmt.execute(rusqlite::params![
+            &rec.command,
+            &rec.backend,
+            &rec.session_id,
+            i64::try_from(rec.duration_us).unwrap_or(i64::MAX),
+            rec.exit_code,
+            i64::try_from(rec.output_bytes).unwrap_or(i64::MAX),
+            i64::try_from(rec.raw_est_bytes).unwrap_or(i64::MAX),
+            &rec.extra_json,
+            now_ms,
+        ])
+        .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Queries recorded telemetry metrics since `cutoff_ms` (bounded for memory safety).
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn query_metrics_since(&self, cutoff_ms: i64) -> AgResult<Vec<MetricRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT command, backend, session_id, duration_us, exit_code, output_bytes, raw_est_bytes, extra_json
+                 FROM metrics WHERE created_at >= ?1 ORDER BY id DESC LIMIT 10000",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([cutoff_ms], row_to_metric)
+            .map_err(map_sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Queries recorded telemetry metrics optionally scoped to a single `session_id`.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn query_metrics_for_session(
+        &self,
+        session_id: Option<&str>,
+    ) -> AgResult<Vec<MetricRecord>> {
+        let mut out = Vec::new();
+        if let Some(sid) = session_id {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT command, backend, session_id, duration_us, exit_code, output_bytes, raw_est_bytes, extra_json
+                     FROM metrics WHERE session_id = ?1 ORDER BY id DESC LIMIT 10000",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([sid], row_to_metric)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT command, backend, session_id, duration_us, exit_code, output_bytes, raw_est_bytes, extra_json
+                     FROM metrics ORDER BY id DESC LIMIT 10000",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt.query_map([], row_to_metric).map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns `(active, promoted, discarded)` session counts.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn query_session_counts(&self) -> AgResult<(u64, u64, u64)> {
+        let active = query_u64(
+            &self.conn,
+            "SELECT COUNT(*) FROM sessions WHERE status = 'active'",
+            [],
+        )?;
+        let promoted = query_u64(
+            &self.conn,
+            "SELECT COUNT(*) FROM sessions WHERE status = 'promoted'",
+            [],
+        )?;
+        let discarded = query_u64(
+            &self.conn,
+            "SELECT COUNT(*) FROM sessions WHERE status = 'discarded'",
+            [],
+        )?;
+        Ok((active, promoted, discarded))
+    }
+
+    /// Returns total checkpoints across all sessions.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn query_total_checkpoints(&self) -> AgResult<u64> {
+        query_u64(&self.conn, "SELECT COUNT(*) FROM checkpoints", [])
+    }
+
+    /// Aggregates file contention hotspots from `leases` and `conflict_tickets`.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn query_conflict_hotspots(&self, session_id: Option<&str>) -> AgResult<Vec<HotspotEntry>> {
+        let mut by_file: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+
+        if let Some(sid) = session_id {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT file_path, COUNT(*) FROM leases WHERE session_id = ?1 GROUP BY file_path")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([sid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let (fp, cnt) = row.map_err(map_sqlite_err)?;
+                by_file.entry(fp).or_insert((0, 0)).0 += u64::try_from(cnt.max(0)).unwrap_or(0);
+            }
+
+            let mut tstmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT file_path, COUNT(*) FROM conflict_tickets WHERE session_a = ?1 OR session_b = ?1 GROUP BY file_path",
+                )
+                .map_err(map_sqlite_err)?;
+            let trows = tstmt
+                .query_map([sid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(map_sqlite_err)?;
+            for row in trows {
+                let (fp, cnt) = row.map_err(map_sqlite_err)?;
+                by_file.entry(fp).or_insert((0, 0)).1 += u64::try_from(cnt.max(0)).unwrap_or(0);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT file_path, COUNT(*) FROM leases GROUP BY file_path")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                let (fp, cnt) = row.map_err(map_sqlite_err)?;
+                by_file.entry(fp).or_insert((0, 0)).0 += u64::try_from(cnt.max(0)).unwrap_or(0);
+            }
+
+            let mut tstmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT file_path, COUNT(*) FROM conflict_tickets GROUP BY file_path",
+                )
+                .map_err(map_sqlite_err)?;
+            let trows = tstmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(map_sqlite_err)?;
+            for row in trows {
+                let (fp, cnt) = row.map_err(map_sqlite_err)?;
+                by_file.entry(fp).or_insert((0, 0)).1 += u64::try_from(cnt.max(0)).unwrap_or(0);
+            }
+        }
+
+        let mut list: Vec<HotspotEntry> = by_file
+            .into_iter()
+            .map(|(file_path, (claim_count, ticket_count))| HotspotEntry {
+                file_path,
+                claim_count,
+                ticket_count,
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            (b.ticket_count, b.claim_count, &a.file_path).cmp(&(
+                a.ticket_count,
+                a.claim_count,
+                &b.file_path,
+            ))
+        });
+        list.truncate(20);
+        Ok(list)
+    }
+
+    /// Returns total published bus events (optionally filtered by `sender_session`).
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn query_bus_event_count(&self, session_id: Option<&str>) -> AgResult<u64> {
+        match session_id {
+            Some(sid) => query_u64(
+                &self.conn,
+                "SELECT COUNT(*) FROM events WHERE sender_session = ?1",
+                [sid],
+            ),
+            None => query_u64(&self.conn, "SELECT COUNT(*) FROM events", []),
+        }
+    }
+
+    /// Returns `(open, resolved, escalated)` conflict ticket counts.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Storage`] on query failure.
+    pub fn query_ticket_counts(&self, session_id: Option<&str>) -> AgResult<(u64, u64, u64)> {
+        if let Some(sid) = session_id {
+            let open = query_u64(
+                &self.conn,
+                "SELECT COUNT(*) FROM conflict_tickets WHERE status = 'open' AND (session_a = ?1 OR session_b = ?1)",
+                [sid],
+            )?;
+            let resolved = query_u64(
+                &self.conn,
+                "SELECT COUNT(*) FROM conflict_tickets WHERE status = 'resolved' AND (session_a = ?1 OR session_b = ?1)",
+                [sid],
+            )?;
+            let escalated = query_u64(
+                &self.conn,
+                "SELECT COUNT(*) FROM conflict_tickets WHERE status = 'escalated' AND (session_a = ?1 OR session_b = ?1)",
+                [sid],
+            )?;
+            Ok((open, resolved, escalated))
+        } else {
+            let open = query_u64(
+                &self.conn,
+                "SELECT COUNT(*) FROM conflict_tickets WHERE status = 'open'",
+                [],
+            )?;
+            let resolved = query_u64(
+                &self.conn,
+                "SELECT COUNT(*) FROM conflict_tickets WHERE status = 'resolved'",
+                [],
+            )?;
+            let escalated = query_u64(
+                &self.conn,
+                "SELECT COUNT(*) FROM conflict_tickets WHERE status = 'escalated'",
+                [],
+            )?;
+            Ok((open, resolved, escalated))
+        }
+    }
+
     /// Deletes expired `output_blobs` rows and returns how many rows were removed.
     ///
     /// # Errors
@@ -734,6 +1535,86 @@ fn row_to_checkpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<Checkpoint> {
         verify_status: parse_verify_status(&verify_raw),
         verify_log_ref: row.get(8)?,
         created_at: row.get(9)?,
+    })
+}
+
+fn normalize_posix_path(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+const fn ticket_status_to_str(status: TicketStatus) -> &'static str {
+    match status {
+        TicketStatus::Open => "open",
+        TicketStatus::Resolved => "resolved",
+        TicketStatus::Escalated => "escalated",
+    }
+}
+
+fn parse_ticket_status(raw: &str) -> TicketStatus {
+    match raw {
+        "resolved" => TicketStatus::Resolved,
+        "escalated" => TicketStatus::Escalated,
+        _ => TicketStatus::Open,
+    }
+}
+
+fn row_to_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
+    Ok(Lease {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        file_path: row.get(2)?,
+        symbol_name: row.get(3)?,
+        intent: row.get(4)?,
+        acquired_at: row.get(5)?,
+        expires_at: row.get(6)?,
+    })
+}
+
+fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<BusEvent> {
+    Ok(BusEvent {
+        seq: row.get(0)?,
+        topic: row.get(1)?,
+        sender_session: row.get(2)?,
+        checkpoint_ref: row.get(3)?,
+        payload_json: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+fn row_to_ticket(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictTicket> {
+    let status_raw: String = row.get(4)?;
+    let rounds_used: i64 = row.get(5)?;
+    let max_rounds: i64 = row.get(6)?;
+    Ok(ConflictTicket {
+        id: row.get(0)?,
+        file_path: row.get(1)?,
+        session_a: row.get(2)?,
+        session_b: row.get(3)?,
+        status: parse_ticket_status(&status_raw),
+        rounds_used: u32::try_from(rounds_used.max(0)).unwrap_or(0),
+        max_rounds: u32::try_from(max_rounds.max(0)).unwrap_or(0),
+        messages_json: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+fn row_to_metric(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricRecord> {
+    let dur: i64 = row.get(3)?;
+    let out_b: i64 = row.get(5)?;
+    let raw_b: i64 = row.get(6)?;
+    Ok(MetricRecord {
+        command: row.get(0)?,
+        backend: row.get(1)?,
+        session_id: row.get(2)?,
+        duration_us: u64::try_from(dur.max(0)).unwrap_or(0),
+        exit_code: row.get(4)?,
+        output_bytes: u64::try_from(out_b.max(0)).unwrap_or(0),
+        raw_est_bytes: u64::try_from(raw_b.max(0)).unwrap_or(0),
+        extra_json: row.get(7)?,
     })
 }
 

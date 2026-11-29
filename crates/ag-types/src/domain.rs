@@ -336,3 +336,226 @@ pub struct OutputSliceReport {
     pub eof: bool,
     pub content: String,
 }
+
+/// Options controlling `ag map` generation and drift checking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapOptions {
+    pub write: bool,
+    pub check: bool,
+    pub include_leases: bool,
+}
+
+/// Output report returned by `ag map [--write] [--check]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapReport {
+    pub map: RepoMap,
+    pub output_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrote_files: Vec<String>,
+    pub drift_detected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_files: Vec<String>,
+    pub total_tracked_files: usize,
+}
+
+/// Request payload for claiming file-level or symbol-level intent leases (`ag lease claim`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseClaimRequest {
+    pub session_id: String,
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    pub intent: String,
+    pub ttl_s: u64,
+    pub strict: bool,
+}
+
+/// Contextual warning describing an overlapping active lease held by a peer session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseOverlap {
+    pub lease_id: String,
+    pub session_id: String,
+    pub file_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_name: Option<String>,
+    pub intent: String,
+    pub expires_at: i64,
+}
+
+/// Result returned by `ag lease claim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseClaimReport {
+    pub granted: bool,
+    pub leases: Vec<Lease>,
+    #[serde(default)]
+    pub overlaps: Vec<LeaseOverlap>,
+}
+
+/// Result returned by `ag lease release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseReleaseReport {
+    pub session_id: String,
+    pub released_count: usize,
+}
+
+/// Request payload for `ag diff <session_id> [--summary]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffRequest {
+    pub session_id: String,
+    pub summary_only: bool,
+}
+
+/// Per-file diff summary with optional AST-extracted changed symbols.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffFileSummary {
+    pub path: String,
+    pub status: String,
+    pub diff_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_symbols: Vec<String>,
+}
+
+/// AST-first diff summary report returned by `ag diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub session_id: String,
+    pub base_commit: String,
+    pub files_changed: u32,
+    pub diff_bytes: u64,
+    pub ast_enabled: bool,
+    pub files: Vec<DiffFileSummary>,
+}
+
+/// Request payload for `ag bus publish`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusPublishRequest {
+    pub session_id: String,
+    pub topic: String,
+    pub payload_json: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_ref: Option<String>,
+}
+
+/// Request payload for `ag bus poll`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusPollRequest {
+    pub since_seq: i64,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    pub limit: usize,
+}
+
+/// Cursor-paginated event poll result returned by `ag bus poll`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusPollReport {
+    pub events: Vec<BusEvent>,
+    pub latest_seq: i64,
+    pub truncated: bool,
+}
+
+/// Single round message recorded inside a [`ConflictTicket`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketMessage {
+    pub round: u32,
+    pub sender_session: String,
+    pub message: String,
+    pub created_at: i64,
+}
+
+/// Request payload for `ag ticket open`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketOpenRequest {
+    pub file_path: String,
+    pub session_a: String,
+    pub session_b: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
+}
+
+/// Request payload for `ag ticket reply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketReplyRequest {
+    pub ticket_id: String,
+    pub sender_session: String,
+    pub message: String,
+}
+
+/// Single telemetry metric row inserted into SQLite `metrics` when `metrics_collection = true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricRecord {
+    pub command: String,
+    pub backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub duration_us: u64,
+    pub exit_code: i32,
+    pub output_bytes: u64,
+    pub raw_est_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_json: Option<String>,
+}
+
+/// Latency percentile aggregation per `(command, backend)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandLatencyStats {
+    pub command: String,
+    pub backend: String,
+    pub count: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+}
+
+/// Measured output byte and token-savings aggregation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenSavingsStats {
+    pub total_output_bytes: u64,
+    pub total_raw_est_bytes: u64,
+    pub saved_bytes: u64,
+    pub saved_tokens_est: u64,
+    pub savings_pct: f64,
+    pub truncation_events: u64,
+}
+
+/// Compact efficiency & performance telemetry report returned by `ag stats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatsReport {
+    pub since_s: u64,
+    pub total_commands: u64,
+    pub latency_by_command: Vec<CommandLatencyStats>,
+    pub total_checkpoints: u64,
+    pub sessions_promoted: u64,
+    pub sessions_discarded: u64,
+    pub sessions_active: u64,
+    pub promotion_rate_pct: f64,
+    pub rollback_events: u64,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub token_savings: TokenSavingsStats,
+}
+
+/// File-level contention hotspot observed across leases and conflict tickets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotspotEntry {
+    pub file_path: String,
+    pub claim_count: u64,
+    pub ticket_count: u64,
+}
+
+/// Post-mortem analysis report returned by `ag analyze [session-id]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzeReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub phase_ms: BTreeMap<String, f64>,
+    pub hotspots: Vec<HotspotEntry>,
+    pub verify_runs: u64,
+    pub verify_failures: u64,
+    pub bus_events_count: u64,
+    pub tickets_open: u64,
+    pub tickets_resolved: u64,
+    pub tickets_escalated: u64,
+}

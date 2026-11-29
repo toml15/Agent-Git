@@ -34,6 +34,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub timing: bool,
 
+    /// Export full tracing span tree to a JSONL or Chrome Trace (`ui.perfetto.dev`) file.
+    #[arg(long = "trace-out", global = true, value_name = "PATH")]
+    pub trace_out: Option<PathBuf>,
+
     /// Force synchronous standalone execution (never touch daemon sockets).
     #[arg(long, global = true, conflicts_with = "daemon")]
     pub standalone: bool,
@@ -159,6 +163,225 @@ pub enum Commands {
         /// Maximum number of bytes to return.
         #[arg(long)]
         limit: Option<usize>,
+    },
+
+    /// Generate, check, or emit the deterministic repository structure map (`STRUCTURE.md`).
+    Map {
+        /// Regenerate deterministic auto-blocks in `STRUCTURE.md` (preserving `<!-- ag:manual -->`).
+        #[arg(long)]
+        write: bool,
+
+        /// Check for structure map drift or missing `@ag:role` annotations (exits `5` on drift).
+        #[arg(long)]
+        check: bool,
+
+        /// Omit active SQLite leases overlay from compact/JSON output.
+        #[arg(long = "no-leases")]
+        no_leases: bool,
+    },
+
+    /// Display AST-first diff summary of changed files and symbols for a session.
+    Diff {
+        /// Target active session ID.
+        session_id: String,
+
+        /// Return compact AST-first changed symbol summary instead of raw hunks.
+        #[arg(long)]
+        summary: bool,
+    },
+
+    /// Manage atomic SQLite file-level and AST symbol-level intent leases.
+    Lease {
+        #[command(subcommand)]
+        action: LeaseCommand,
+    },
+
+    /// Publish and poll multi-agent events via SQLite WAL (`feature = "comms"`).
+    Bus {
+        #[command(subcommand)]
+        action: BusCommand,
+    },
+
+    /// Manage bounded-round multi-agent conflict tickets (`feature = "comms"`).
+    Ticket {
+        #[command(subcommand)]
+        action: TicketCommand,
+    },
+
+    /// Display local efficiency, latency percentiles, and measured token savings (`feature = "analyze"`).
+    Stats {
+        /// Lookback window duration (e.g. `7d`, `24h`, `30m`, `3600s`).
+        #[arg(long, default_value = "7d")]
+        since: String,
+    },
+
+    /// Deep-dive post-mortem analysis across phases, conflict hotspots, retries, and comms (`feature = "analyze"`).
+    Analyze {
+        /// Optional session ID to focus the post-mortem on.
+        session_id: Option<String>,
+    },
+}
+
+/// Subcommands under `ag lease`.
+#[derive(Debug, Subcommand)]
+pub enum LeaseCommand {
+    /// Atomically claim file-level or symbol-level intent leases with TTL and overlap warnings.
+    Claim {
+        /// Active session ID claiming the lease.
+        #[arg(long)]
+        session: String,
+
+        /// One or more repo-relative file paths to claim.
+        #[arg(long = "file", required = true)]
+        files: Vec<String>,
+
+        /// Optional AST symbol names (requires `ast_leases = true`; falls back to file-level otherwise).
+        #[arg(long = "symbol")]
+        symbols: Vec<String>,
+
+        /// Human/agent-readable description of intended changes.
+        #[arg(long)]
+        intent: String,
+
+        /// Lease TTL in seconds.
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+
+        /// Reject claim with exit code `4` (`CONFLICT_DETECTED`) if an active peer lease overlaps.
+        #[arg(long)]
+        strict: bool,
+    },
+
+    /// Release active leases held by a session.
+    Release {
+        /// Session ID releasing leases.
+        #[arg(long)]
+        session: String,
+
+        /// Optional subset of file paths to release (omitting releases all leases for the session).
+        #[arg(long = "file")]
+        files: Vec<String>,
+    },
+
+    /// List all currently active (non-expired) leases.
+    List {
+        /// Optional repo-relative file path filter.
+        #[arg(long)]
+        file: Option<String>,
+    },
+}
+
+/// Subcommands under `ag bus`.
+#[derive(Debug, Subcommand)]
+pub enum BusCommand {
+    /// Publish a structured JSON event to the SQLite WAL event bus.
+    Publish {
+        /// Sender session ID.
+        #[arg(long)]
+        session: String,
+
+        /// Event topic (e.g. `ContractReady`, `ConflictAlert`).
+        #[arg(long)]
+        topic: String,
+
+        /// JSON payload string.
+        #[arg(long, default_value = "{}")]
+        payload: String,
+
+        /// Optional Git commit SHA or ref associated with this event.
+        #[arg(long = "checkpoint-ref")]
+        checkpoint_ref: Option<String>,
+    },
+
+    /// Poll cursor-paginated events strictly after `--since <seq>`.
+    Poll {
+        /// Cursor sequence number (`0` starts from the beginning).
+        #[arg(long, default_value_t = 0)]
+        since: i64,
+
+        /// Optional topic filter(s).
+        #[arg(long = "topic")]
+        topics: Vec<String>,
+
+        /// Maximum number of events returned per poll.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+/// Ticket status filter argument for `ag ticket list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TicketStatusArg {
+    Open,
+    Resolved,
+    Escalated,
+}
+
+impl From<TicketStatusArg> for ag_types::TicketStatus {
+    fn from(value: TicketStatusArg) -> Self {
+        match value {
+            TicketStatusArg::Open => Self::Open,
+            TicketStatusArg::Resolved => Self::Resolved,
+            TicketStatusArg::Escalated => Self::Escalated,
+        }
+    }
+}
+
+/// Subcommands under `ag ticket`.
+#[derive(Debug, Subcommand)]
+pub enum TicketCommand {
+    /// Open a conflict ticket between two sessions on an overlapping file.
+    Open {
+        /// Repo-relative conflicting file path.
+        #[arg(long)]
+        file: String,
+
+        /// First session ID (initiator).
+        #[arg(long = "session-a")]
+        session_a: String,
+
+        /// Second session ID (peer).
+        #[arg(long = "session-b")]
+        session_b: String,
+
+        /// Initial context/proposal message.
+        #[arg(long)]
+        message: String,
+
+        /// Optional override for `limits.conflict_ticket_max_rounds`.
+        #[arg(long = "max-rounds")]
+        max_rounds: Option<u32>,
+    },
+
+    /// Append a reply round to an open conflict ticket (auto-escalates at `max_rounds`).
+    Reply {
+        /// Ticket ID (`tkt_...`).
+        ticket_id: String,
+
+        /// Replying session ID.
+        #[arg(long)]
+        session: String,
+
+        /// Reply message.
+        #[arg(long)]
+        message: String,
+    },
+
+    /// Mark a conflict ticket resolved.
+    Resolve {
+        /// Ticket ID (`tkt_...`).
+        ticket_id: String,
+
+        /// Optional resolution summary note.
+        #[arg(long)]
+        note: Option<String>,
+    },
+
+    /// List conflict tickets (optionally filtered by status).
+    List {
+        /// Optional status filter (`open`, `resolved`, `escalated`).
+        #[arg(long, value_enum)]
+        status: Option<TicketStatusArg>,
     },
 }
 

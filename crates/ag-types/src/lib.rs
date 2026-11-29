@@ -13,12 +13,15 @@ pub use config::{
     ResolvedConfig, TraceExport, Verbosity, VerifyConfig,
 };
 pub use domain::{
-    new_prefixed_id, BusEvent, CheckStatus, Checkpoint, CheckpointCreateRequest,
-    CheckpointRollbackReport, CheckpointRollbackRequest, CompileFeatures, ConflictTicket,
-    DoctorCheck, DoctorReport, InitReport, Lease, OutputBlobRef, OutputSliceReport, PromoteReport,
-    PromoteRequest, RepoMap, Session, SessionDiscardReport, SessionStartReport,
-    SessionStartRequest, SessionStatus, TicketStatus, VerifyCommandResult, VerifyReport,
-    VerifyRunRequest, VerifyStatus,
+    new_prefixed_id, AnalyzeReport, BusEvent, BusPollReport, BusPollRequest, BusPublishRequest,
+    CheckStatus, Checkpoint, CheckpointCreateRequest, CheckpointRollbackReport,
+    CheckpointRollbackRequest, CommandLatencyStats, CompileFeatures, ConflictTicket,
+    DiffFileSummary, DiffReport, DiffRequest, DoctorCheck, DoctorReport, HotspotEntry, InitReport,
+    Lease, LeaseClaimReport, LeaseClaimRequest, LeaseOverlap, LeaseReleaseReport, MapOptions,
+    MapReport, MetricRecord, OutputBlobRef, OutputSliceReport, PromoteReport, PromoteRequest,
+    RepoMap, RepoMapFile, Session, SessionDiscardReport, SessionStartReport, SessionStartRequest,
+    SessionStatus, StatsReport, TicketMessage, TicketOpenRequest, TicketReplyRequest, TicketStatus,
+    TokenSavingsStats, VerifyCommandResult, VerifyReport, VerifyRunRequest, VerifyStatus,
 };
 pub use error::{AgError, AgResult, DisabledReason, ExitCode};
 pub use output::{
