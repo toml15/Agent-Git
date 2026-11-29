@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 /// Static-dispatch coordination backend selected at CLI startup.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
-pub enum Backend {
+pub(crate) enum Backend {
     Direct(DirectBackend),
     #[cfg(feature = "daemon")]
     Daemon(ag_daemon::DaemonBackend),
@@ -36,7 +36,7 @@ impl Backend {
     ///
     /// # Errors
     /// Returns [`AgError::DaemonUnavailable`] (`7`) or [`AgError::FeatureDisabled`] (`6`) if daemon mode is forced and unavailable.
-    pub fn select(repo_ctx: RepoContext, config: Config) -> AgResult<Self> {
+    pub(crate) fn select(repo_ctx: RepoContext, config: Config) -> AgResult<Self> {
         match config.mode.backend {
             BackendMode::Standalone => Ok(Self::Direct(DirectBackend::new(repo_ctx, config))),
             BackendMode::Auto => {
@@ -99,7 +99,7 @@ impl Backend {
 /// # Errors
 /// Returns [`AgError::Io`] if locating the current executable or spawning the child process fails.
 #[cfg(feature = "daemon")]
-pub fn spawn_detached_daemon(repo_root: &Path) -> AgResult<()> {
+pub(crate) fn spawn_detached_daemon(repo_root: &Path) -> AgResult<()> {
     let exe = std::env::current_exe().map_err(|err| AgError::io("locating ag executable", err))?;
 
     #[cfg(unix)]
@@ -155,7 +155,10 @@ pub fn spawn_detached_daemon(repo_root: &Path) -> AgResult<()> {
 /// # Errors
 /// Returns [`AgError::DaemonUnavailable`] if the daemon fails to become ready in time.
 #[cfg(feature = "daemon")]
-pub fn wait_for_daemon_ready(ag_dir: &Path, timeout_ms: u64) -> AgResult<ag_daemon::DaemonBackend> {
+pub(crate) fn wait_for_daemon_ready(
+    ag_dir: &Path,
+    timeout_ms: u64,
+) -> AgResult<ag_daemon::DaemonBackend> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
         if let Some(client) = ag_daemon::DaemonBackend::probe(ag_dir, 50) {

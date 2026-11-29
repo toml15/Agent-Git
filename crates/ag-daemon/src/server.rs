@@ -352,12 +352,13 @@ async fn handle_connection<S>(
             break;
         }
 
-        let resp = dispatch_rpc(&req, &state);
+        let is_shutdown = req.method == "daemon.shutdown";
+        let resp = dispatch_rpc(req, &state);
         if write_json_line(&mut write_half, &resp).await.is_err() {
             break;
         }
 
-        if req.method == "daemon.shutdown" {
+        if is_shutdown {
             let _ = state.shutdown_tx.send(true);
             break;
         }
@@ -497,25 +498,26 @@ async fn handle_bus_subscribe<W>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn dispatch_rpc(req: &RpcRequest, state: &DaemonState) -> RpcResponse {
+fn dispatch_rpc(req: RpcRequest, state: &DaemonState) -> RpcResponse {
+    let req_id = req.id;
+    let params = req.params;
     let result: AgResult<Value> = match req.method.as_str() {
         "daemon.ping" => to_val(state.status()),
         "daemon.shutdown" => Ok(json!({ "shutting_down": true })),
-        "session.start" => from_params::<SessionStartRequest>(&req.params)
+        "session.start" => from_params::<SessionStartRequest>(params)
             .and_then(|p| state.backend.session_start(p))
             .and_then(to_val),
         "session.list" => {
-            let include_all = req
-                .params
+            let include_all = params
                 .get("include_all")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             state.backend.session_list(include_all).and_then(to_val)
         }
-        "session.discard" => str_param(&req.params, "session_id")
+        "session.discard" => str_param(&params, "session_id")
             .and_then(|id| state.backend.session_discard(id))
             .and_then(to_val),
-        "checkpoint.create" => from_params::<CheckpointCreateRequest>(&req.params).and_then(|p| {
+        "checkpoint.create" => from_params::<CheckpointCreateRequest>(params).and_then(|p| {
             let sid = p.session_id.clone();
             let ckpt = state.backend.checkpoint_create(p)?;
             if let Some(ref tx) = state.shadow_tx {
@@ -523,28 +525,22 @@ fn dispatch_rpc(req: &RpcRequest, state: &DaemonState) -> RpcResponse {
             }
             to_val(ckpt)
         }),
-        "checkpoint.list" => str_param(&req.params, "session_id")
+        "checkpoint.list" => str_param(&params, "session_id")
             .and_then(|id| state.backend.checkpoint_list(id))
             .and_then(to_val),
-        "checkpoint.rollback" => from_params::<CheckpointRollbackRequest>(&req.params)
+        "checkpoint.rollback" => from_params::<CheckpointRollbackRequest>(params)
             .and_then(|p| state.backend.checkpoint_rollback(p))
             .and_then(to_val),
-        "verify.run" => from_params::<VerifyRunRequest>(&req.params)
+        "verify.run" => from_params::<VerifyRunRequest>(params)
             .and_then(|p| state.backend.verify_run(p))
             .and_then(to_val),
-        "session.promote" => from_params::<PromoteRequest>(&req.params)
+        "session.promote" => from_params::<PromoteRequest>(params)
             .and_then(|p| state.backend.promote(p))
             .and_then(to_val),
-        "output.read" => str_param(&req.params, "ref_id").and_then(|ref_id| {
-            let offset = usize::try_from(
-                req.params
-                    .get("offset")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            )
-            .unwrap_or(0);
-            let limit = req
-                .params
+        "output.read" => str_param(&params, "ref_id").and_then(|ref_id| {
+            let offset = usize::try_from(params.get("offset").and_then(Value::as_u64).unwrap_or(0))
+                .unwrap_or(0);
+            let limit = params
                 .get("limit")
                 .and_then(Value::as_u64)
                 .and_then(|v| usize::try_from(v).ok());
@@ -553,13 +549,13 @@ fn dispatch_rpc(req: &RpcRequest, state: &DaemonState) -> RpcResponse {
                 .output_read(ref_id, offset, limit)
                 .and_then(to_val)
         }),
-        "repo.map" => from_params::<MapOptions>(&req.params)
+        "repo.map" => from_params::<MapOptions>(params)
             .and_then(|p| state.backend.repo_map(p))
             .and_then(to_val),
-        "diff.summary" => from_params::<DiffRequest>(&req.params)
+        "diff.summary" => from_params::<DiffRequest>(params)
             .and_then(|p| state.backend.diff_session(p))
             .and_then(to_val),
-        "lease.claim" => from_params::<LeaseClaimRequest>(&req.params).and_then(|p| {
+        "lease.claim" => from_params::<LeaseClaimRequest>(params).and_then(|p| {
             let session_id = p.session_id.clone();
             let report = state.backend.lease_claim(p)?;
             if !report.overlaps.is_empty() {
@@ -574,9 +570,8 @@ fn dispatch_rpc(req: &RpcRequest, state: &DaemonState) -> RpcResponse {
             }
             to_val(report)
         }),
-        "lease.release" => str_param(&req.params, "session_id").and_then(|sid| {
-            let files: Vec<String> = req
-                .params
+        "lease.release" => str_param(&params, "session_id").and_then(|sid| {
+            let files: Vec<String> = params
                 .get("files")
                 .and_then(Value::as_array)
                 .map(|arr| {
@@ -589,52 +584,50 @@ fn dispatch_rpc(req: &RpcRequest, state: &DaemonState) -> RpcResponse {
             state.backend.lease_release(sid, &files).and_then(to_val)
         }),
         "lease.list" => {
-            let file = req.params.get("file").and_then(Value::as_str);
+            let file = params.get("file").and_then(Value::as_str);
             state.backend.lease_list(file).and_then(to_val)
         }
-        "bus.publish" => from_params::<BusPublishRequest>(&req.params).and_then(|p| {
+        "bus.publish" => from_params::<BusPublishRequest>(params).and_then(|p| {
             let ev = state.backend.bus_publish(p)?;
             state.notify_event(&ev);
             to_val(ev)
         }),
-        "bus.poll" => from_params::<BusPollRequest>(&req.params)
+        "bus.poll" => from_params::<BusPollRequest>(params)
             .and_then(|p| state.backend.bus_poll(p))
             .and_then(to_val),
-        "ticket.open" => from_params::<TicketOpenRequest>(&req.params)
+        "ticket.open" => from_params::<TicketOpenRequest>(params)
             .and_then(|p| state.backend.ticket_open(p))
             .and_then(to_val),
-        "ticket.reply" => from_params::<TicketReplyRequest>(&req.params)
+        "ticket.reply" => from_params::<TicketReplyRequest>(params)
             .and_then(|p| state.backend.ticket_reply(p))
             .and_then(to_val),
-        "ticket.resolve" => str_param(&req.params, "ticket_id").and_then(|id| {
-            let note = req.params.get("note").and_then(Value::as_str);
+        "ticket.resolve" => str_param(&params, "ticket_id").and_then(|id| {
+            let note = params.get("note").and_then(Value::as_str);
             state.backend.ticket_resolve(id, note).and_then(to_val)
         }),
         "ticket.list" => {
-            let status: Option<TicketStatus> = req
-                .params
+            let status: Option<TicketStatus> = params
                 .get("status")
                 .filter(|v| !v.is_null())
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
             state.backend.ticket_list(status).and_then(to_val)
         }
         "stats" => {
-            let since_s = req
-                .params
+            let since_s = params
                 .get("since_s")
                 .and_then(Value::as_u64)
                 .unwrap_or(7 * 86_400);
             state.backend.stats(since_s).and_then(to_val)
         }
         "analyze" => {
-            let sid = req.params.get("session_id").and_then(Value::as_str);
+            let sid = params.get("session_id").and_then(Value::as_str);
             state.backend.analyze(sid).and_then(to_val)
         }
         "shadow.check" => {
-            let sid = req.params.get("session_id").and_then(Value::as_str);
+            let sid = params.get("session_id").and_then(Value::as_str);
             state.backend.check_conflicts(sid).and_then(to_val)
         }
-        "workspace.sync" => from_params::<WorkspaceSyncRequest>(&req.params)
+        "workspace.sync" => from_params::<WorkspaceSyncRequest>(params)
             .and_then(|p| state.backend.workspace_sync(p))
             .and_then(to_val),
         other => Err(AgError::Usage {
@@ -645,11 +638,11 @@ fn dispatch_rpc(req: &RpcRequest, state: &DaemonState) -> RpcResponse {
     match result {
         Ok(val) => RpcResponse {
             jsonrpc: "2.0".to_string(),
-            id: req.id,
+            id: req_id,
             result: Some(val),
             error: None,
         },
-        Err(err) => error_response(req.id, &err),
+        Err(err) => error_response(req_id, &err),
     }
 }
 
@@ -774,8 +767,8 @@ where
     writer.flush().await
 }
 
-fn from_params<T: serde::de::DeserializeOwned>(params: &Value) -> AgResult<T> {
-    serde_json::from_value(params.clone()).map_err(|err| AgError::Usage {
+fn from_params<T: serde::de::DeserializeOwned>(params: Value) -> AgResult<T> {
+    serde_json::from_value(params).map_err(|err| AgError::Usage {
         message: format!("invalid JSON-RPC params: {err}"),
     })
 }

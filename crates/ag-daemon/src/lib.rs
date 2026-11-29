@@ -18,33 +18,16 @@ pub const fn daemon_subsystem_label() -> &'static str {
     "ag-daemon (single-threaded tokio IPC server + sync client)"
 }
 
-/// Reports compile-time core features visible to the daemon subsystem.
-#[must_use]
-pub const fn daemon_compile_features() -> ag_types::CompileFeatures {
-    ag_core::core_compile_features(true, false)
-}
-
-/// Verifies the minimal `tokio` single-threaded runtime builder is linked properly without spawning threads.
-///
-/// # Errors
-/// Returns [`ag_types::AgError::Internal`] if creating a `current_thread` tokio runtime fails.
-pub fn verify_runtime_support() -> ag_types::AgResult<()> {
-    let _rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .map_err(|err| ag_types::AgError::Internal {
-            message: format!("failed to build single-threaded tokio runtime: {err}"),
-        })?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn single_threaded_runtime_builds() {
-        assert!(verify_runtime_support().is_ok());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        assert!(rt.is_ok());
         assert!(daemon_subsystem_label().contains("ag-daemon"));
     }
 }

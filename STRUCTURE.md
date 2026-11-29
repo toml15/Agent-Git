@@ -1,7 +1,7 @@
 # Repository Structure
 
 <!-- ag:auto:start section="header" -->
-Branch: `main` | Tracked files: `71`
+Branch: `main` | Tracked files: `77`
 <!-- ag:auto:end -->
 
 <!-- ag:auto:start section="tree" -->
@@ -12,13 +12,20 @@ Branch: `main` | Tracked files: `71`
 .ag/
   config.toml
 .github/
+  ISSUE_TEMPLATE/
+    bug_report.md
+    feature_request.md
   workflows/
     ci.yml
 .gitignore
 AGENTS.md
+CHANGELOG.md
+CONTRIBUTING.md
 Cargo.lock
 Cargo.toml
 DESIGN.md
+LICENSE-APACHE
+LICENSE-MIT
 README.md
 STRUCTURE.md
 benches/
@@ -102,7 +109,7 @@ tests/
 
 ### Area Indexes
 - [`docs/structure/.ag.md`](docs/structure/.ag.md) (1 files)
-- [`docs/structure/.github.md`](docs/structure/.github.md) (1 files)
+- [`docs/structure/.github.md`](docs/structure/.github.md) (3 files)
 - [`docs/structure/benches.md`](docs/structure/benches.md) (2 files)
 - [`docs/structure/crates-ag-cli.md`](docs/structure/crates-ag-cli.md) (10 files)
 - [`docs/structure/crates-ag-core.md`](docs/structure/crates-ag-core.md) (14 files)
@@ -110,7 +117,7 @@ tests/
 - [`docs/structure/crates-ag-mcp.md`](docs/structure/crates-ag-mcp.md) (4 files)
 - [`docs/structure/crates-ag-types.md`](docs/structure/crates-ag-types.md) (7 files)
 - [`docs/structure/docs.md`](docs/structure/docs.md) (17 files)
-- [`docs/structure/root.md`](docs/structure/root.md) (9 files)
+- [`docs/structure/root.md`](docs/structure/root.md) (13 files)
 - [`docs/structure/tests.md`](docs/structure/tests.md) (1 files)
 
 ### Ignored File Groups

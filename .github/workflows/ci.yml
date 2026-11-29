@@ -53,10 +53,12 @@ jobs:
       - name: Run reproducible Token-Savings Benchmark
         run: cargo bench --bench token_savings
 
-      - name: Verify zero tokio dependency in ag-core & pure-CLI build
+      - name: Verify zero tokio dependency in ag-core, ag-mcp & pure-CLI build
         shell: bash
         run: |
           ! cargo tree -p ag-core | grep -q "tokio"
+          ! cargo tree -p ag-types | grep -q "tokio"
+          ! cargo tree -p ag-mcp | grep -q "tokio"
           ! cargo tree -p ag-cli --no-default-features | grep -q "tokio"
 
   deny:

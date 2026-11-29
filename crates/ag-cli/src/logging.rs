@@ -86,7 +86,7 @@ where
 }
 
 /// Guard returned by [`init_logging`] that flushes `--trace-out` spans on exit.
-pub struct TraceExportGuard {
+pub(crate) struct TraceExportGuard {
     out_path: Option<PathBuf>,
     export_mode: TraceExport,
     buf: Option<Arc<Mutex<TraceBuffer>>>,
@@ -94,7 +94,7 @@ pub struct TraceExportGuard {
 
 impl TraceExportGuard {
     /// Writes collected tracing spans to the configured `--trace-out` file (if enabled).
-    pub fn flush(&self) {
+    pub(crate) fn flush(&self) {
         let (Some(path), Some(buf)) = (&self.out_path, &self.buf) else {
             return;
         };
@@ -141,7 +141,7 @@ impl TraceExportGuard {
 /// Precedence: `AG_LOG` environment variable overrides resolved `verbosity`.
 /// When `verbosity == Verbosity::Off`, `AG_LOG` is unset, and `trace_out` is `None`, logging short-circuits cleanly.
 #[must_use]
-pub fn init_logging(
+pub(crate) fn init_logging(
     verbosity: Verbosity,
     trace_out: Option<&Path>,
     export_mode: TraceExport,

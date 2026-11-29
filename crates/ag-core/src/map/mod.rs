@@ -423,11 +423,19 @@ pub fn is_source_code_path(path: &str) -> bool {
 }
 
 fn normalize_posix(path: &str) -> String {
-    path.replace('\\', "/")
+    if path.contains('\\') {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
 }
 
-fn normalize_newlines(s: &str) -> String {
-    s.replace("\r\n", "\n")
+fn normalize_newlines(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains("\r\n") {
+        std::borrow::Cow::Owned(s.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 #[cfg(test)]

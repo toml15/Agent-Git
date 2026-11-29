@@ -8,5 +8,15 @@
 .ag/state.db-shm
 .ag/daemon.sock
 .ag/daemon.pid
+.ag/daemon.lock
 .ag/worktrees/
 .ag/traces/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*~

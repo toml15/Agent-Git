@@ -1,8 +1,7 @@
-# cargo-deny configuration — enforces docs/EFFICIENCY.md dependency hygiene
+# cargo-deny v2 configuration — enforces docs/EFFICIENCY.md dependency hygiene
+version = 2
 
 [advisories]
-db-path = "~/.cargo/advisory-db"
-db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = []
 
 [licenses]
@@ -16,6 +15,8 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
+    "0BSD",
+    "Unlicense",
 ]
 confidence-threshold = 0.8
 
@@ -26,14 +27,14 @@ highlight = "all"
 
 # Explicitly forbid heavy / unnecessary crates (see docs/EFFICIENCY.md)
 deny = [
-    { name = "openssl-sys", reason = "No TLS/OpenSSL needed for local IPC; keep binary small and portable." },
-    { name = "reqwest", reason = "No HTTP client needed in local agent-git." },
-    { name = "hyper", reason = "No HTTP stack needed; use UDS NDJSON IPC." },
-    { name = "actix-web", reason = "Too heavy for local daemon IPC." },
-    { name = "axum", reason = "Too heavy for local daemon IPC." },
-    { name = "diesel", reason = "Use lightweight rusqlite directly." },
-    { name = "sea-orm", reason = "Use lightweight rusqlite directly." },
-    { name = "git2", reason = "Prefer pure-Rust gix (gitoxide) unless explicitly approved." },
+    { crate = "openssl-sys", reason = "No TLS/OpenSSL needed for local IPC; keep binary small and portable." },
+    { crate = "reqwest", reason = "No HTTP client needed in local agent-git." },
+    { crate = "hyper", reason = "No HTTP stack needed; use UDS/Named Pipe NDJSON IPC." },
+    { crate = "actix-web", reason = "Too heavy for local daemon IPC." },
+    { crate = "axum", reason = "Too heavy for local daemon IPC." },
+    { crate = "diesel", reason = "Use lightweight rusqlite directly." },
+    { crate = "sea-orm", reason = "Use lightweight rusqlite directly." },
+    { crate = "git2", reason = "Prefer pure-Rust gix (gitoxide) unless explicitly approved." },
 ]
 
 [sources]

@@ -19,7 +19,7 @@ Git was designed for human developers working sequentially on one branch per che
 ### 2.1 Single All-in-One Binary with Dual-Mode Static Dispatch
 Rather than shipping separate CLI/server binaries or forcing users to run an always-on daemon for single-agent tasks, `ag` compiles into a single binary with a static enum dispatch (`Backend::Direct(DirectBackend)` vs. `Backend::Daemon(DaemonBackend)`):
 
-- **Trade-off:** We avoid `Box<dyn CoordBackend>` on hot paths and keep `ag-types` and `ag-core` **100% synchronous** (verified in CI via `cargo tree` asserting zero `tokio` in `ag-core` and `--no-default-features`).
+- **Trade-off:** We avoid `Box<dyn CoordBackend>` on hot paths and keep `ag-types`, `ag-core`, and `ag-mcp` **100% synchronous** (verified in CI via `cargo tree` asserting zero `tokio` in `ag-core`, `ag-types`, `ag-mcp`, and `--no-default-features`).
 - **Payoff:** Standalone CLI commands (`ag session list`, `ag map`, `ag checkpoint`) exit immediately with **0 MB idle RAM** and **~2.8 ms** core discovery latency. When multi-agent coordination is needed, `ag daemon start` activates live event streaming (`bus poll --follow`) and background shadow-merge checks; stopping the daemon falls back transparently to `DirectBackend` in `mode.backend = "auto"`.
 
 ### 2.2 Single-Threaded `tokio` Daemon + Synchronous IPC Client

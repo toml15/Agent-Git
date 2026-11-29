@@ -1,17 +1,19 @@
 [package]
 name = "ag-mcp"
+description = "Lean 9-tool Model Context Protocol (MCP) stdio server adapter for agent-git (~661 tokens schema footprint)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 ag-core.workspace = true
 ag-types.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 
 [lints]
