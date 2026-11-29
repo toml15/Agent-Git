@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 /// Metadata persisted in `.ag/daemon.pid` while the daemon is active.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

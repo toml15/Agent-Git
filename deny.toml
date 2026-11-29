@@ -1,5 +1,4 @@
-# cargo-deny v2 configuration — enforces docs/EFFICIENCY.md dependency hygiene
-version = 2
+# cargo-deny configuration — enforces docs/EFFICIENCY.md dependency hygiene
 
 [advisories]
 ignore = []

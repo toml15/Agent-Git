@@ -1205,10 +1205,7 @@ fn to_git_path(path: &Path) -> String {
 #[cfg(unix)]
 fn file_entry_mode(path: &Path) -> EntryMode {
     use std::os::unix::fs::PermissionsExt;
-    if std::fs::metadata(path)
-        .map(|m| (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
-    {
+    if std::fs::metadata(path).is_ok_and(|m| (m.permissions().mode() & 0o111) != 0) {
         EntryKind::BlobExecutable.into()
     } else {
         EntryKind::Blob.into()
